@@ -1,0 +1,11 @@
+# Syncthing
+.stfolder/
+.stignore
+.stversions/
+*.sync-conflict-*
+
+# Editors / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
