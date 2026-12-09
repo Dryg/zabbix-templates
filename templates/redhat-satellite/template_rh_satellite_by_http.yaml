@@ -1,0 +1,1671 @@
+zabbix_export:
+  version: '8.0'
+  template_groups:
+    - uuid: a571c0d144b14fd4a87a9d9b2aa9fcd6
+      name: Templates/Applications
+  templates:
+    - uuid: 717a367b32574970a36f61a92e3258ce
+      template: Red Hat Satellite by HTTP
+      name: Red Hat Satellite by HTTP
+      description: |-
+        Monitors Red Hat Satellite 6.18+ (Foreman/Katello) through its REST API with HTTP agent items:
+        - backend services from /api/ping (Candlepin, Pulp, Foreman Tasks, Katello events, database),
+        - repository sync status per repository (LLD) and content view publish/promote status per CV (LLD),
+        - paused / long-running / failed Foreman tasks and failed remote execution jobs,
+        - hosts not checking in, hosts by errata status and installable errata counts,
+        - subscription manifest expiration,
+        - HTTPS certificate expiration and validity (Zabbix agent 2, passive).
+
+        Setup: link to the Satellite host (it needs a Zabbix agent 2 interface), set {$SATELLITE.HOST},
+        {$SATELLITE.USER}, {$SATELLITE.TOKEN} (secret) and {$SATELLITE.ORG.ID} on the host.
+        The API user needs the Viewer role in the organization and all locations.
+        See README.md for the full deployment procedure.
+      groups:
+        - name: Templates/Applications
+      items:
+        - uuid: 9ef8598846784f0db0fdf0589256712b
+          name: 'Satellite: HTTPS service state'
+          type: SIMPLE
+          key: net.tcp.service[https,{$SATELLITE.HOST},{$SATELLITE.PORT}]
+          delay: 1m
+          history: 7d
+          value_type: UNSIGNED
+          description: Checks that Satellite accepts TCP connections on the HTTPS port.
+          valuemap:
+            name: Service state
+          tags:
+            - tag: component
+              value: health
+          triggers:
+            - uuid: e0a89adf82e84bab9b6e77594937ab7a
+              expression: max(/Red Hat Satellite by HTTP/net.tcp.service[https,{$SATELLITE.HOST},{$SATELLITE.PORT}],3m)=0
+              name: 'Satellite: HTTPS service is down'
+              priority: HIGH
+              description: Satellite does not accept TCP connections on {$SATELLITE.HOST}:{$SATELLITE.PORT} for 3 minutes.
+              tags:
+                - tag: scope
+                  value: availability
+        - uuid: c4faed3a4e28482cb71c0bb372633ea8
+          name: 'Satellite: Get ping'
+          type: HTTP_AGENT
+          key: satellite.ping.get
+          delay: 1m
+          history: 1h
+          trends: '0'
+          value_type: TEXT
+          authtype: BASIC
+          username: '{$SATELLITE.USER}'
+          password: '{$SATELLITE.TOKEN}'
+          description: Raw /api/ping response (Foreman database and Katello backend services). Master item for service status items and service discovery.
+          timeout: 30s
+          url: https://{$SATELLITE.HOST}:{$SATELLITE.PORT}/api/ping
+          headers:
+            - name: Accept
+              value: application/json
+          verify_peer: 'YES'
+          verify_host: 'YES'
+          tags:
+            - tag: component
+              value: raw
+          triggers:
+            - uuid: 3195fef614db4f419b0c7f7d794b2df3
+              expression: nodata(/Red Hat Satellite by HTTP/satellite.ping.get,{$SATELLITE.PING.NODATA.TIMEOUT})=1
+              name: 'Satellite: Failed to fetch /api/ping'
+              priority: AVERAGE
+              description: No data from /api/ping for {$SATELLITE.PING.NODATA.TIMEOUT}. Check the item error in Latest data (HTTP status, TLS verification, httpd/Puma on Satellite).
+              manual_close: 'YES'
+              dependencies:
+                - name: 'Satellite: HTTPS service is down'
+                  expression: max(/Red Hat Satellite by HTTP/net.tcp.service[https,{$SATELLITE.HOST},{$SATELLITE.PORT}],3m)=0
+              tags:
+                - tag: scope
+                  value: availability
+        - uuid: bfee614759764aa2b15dee4de4968ca2
+          name: 'Satellite: Katello backend status'
+          type: DEPENDENT
+          key: satellite.katello.status
+          delay: '0'
+          history: 7d
+          value_type: UNSIGNED
+          description: Overall Katello status from /api/ping. FAIL when any backend service fails; see per-service items for details.
+          valuemap:
+            name: Satellite service status
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.results.katello.status
+            - type: JAVASCRIPT
+              parameters:
+                - 'return String(value).toLowerCase() === ''ok'' ? 1 : 0;'
+          master_item:
+            key: satellite.ping.get
+          tags:
+            - tag: component
+              value: health
+        - uuid: b94a165aca844a149f0bc4b881e10d63
+          name: 'Satellite: Foreman database active'
+          type: DEPENDENT
+          key: satellite.foreman.db.active
+          delay: '0'
+          history: 7d
+          value_type: UNSIGNED
+          description: Whether Foreman can talk to its PostgreSQL database.
+          valuemap:
+            name: Satellite database state
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.results.foreman.database.active
+            - type: BOOL_TO_DECIMAL
+          master_item:
+            key: satellite.ping.get
+          tags:
+            - tag: component
+              value: health
+          triggers:
+            - uuid: 65ac8cdd099242faa8bce29593008679
+              expression: last(/Red Hat Satellite by HTTP/satellite.foreman.db.active)=0
+              name: 'Satellite: Foreman database is not active'
+              priority: HIGH
+              description: Foreman reports that its database connection is not active.
+              tags:
+                - tag: scope
+                  value: availability
+        - uuid: e69618cb7fca444a8e4bede6dcb8fb35
+          name: 'Satellite: Get organization'
+          type: HTTP_AGENT
+          key: satellite.org.get
+          delay: 5m
+          history: 1h
+          trends: '0'
+          value_type: TEXT
+          authtype: BASIC
+          username: '{$SATELLITE.USER}'
+          password: '{$SATELLITE.TOKEN}'
+          description: Raw organization details (authenticated call). Also used to detect authentication problems.
+          timeout: 30s
+          url: https://{$SATELLITE.HOST}:{$SATELLITE.PORT}/katello/api/organizations/{$SATELLITE.ORG.ID}
+          headers:
+            - name: Accept
+              value: application/json
+          verify_peer: 'YES'
+          verify_host: 'YES'
+          tags:
+            - tag: component
+              value: raw
+          triggers:
+            - uuid: 7b7814c56b754be9a469117ebc0e8945
+              expression: nodata(/Red Hat Satellite by HTTP/satellite.org.get,{$SATELLITE.API.NODATA.TIMEOUT})=1
+              name: 'Satellite: Authenticated API requests are failing'
+              priority: AVERAGE
+              description: 'No data from authenticated API calls for {$SATELLITE.API.NODATA.TIMEOUT}. Most common causes: expired or revoked Personal Access Token, locked/deleted user {$SATELLITE.USER}, missing Viewer role or organization assignment, wrong {$SATELLITE.ORG.ID}.'
+              manual_close: 'YES'
+              dependencies:
+                - name: 'Satellite: HTTPS service is down'
+                  expression: max(/Red Hat Satellite by HTTP/net.tcp.service[https,{$SATELLITE.HOST},{$SATELLITE.PORT}],3m)=0
+                - name: 'Satellite: Failed to fetch /api/ping'
+                  expression: nodata(/Red Hat Satellite by HTTP/satellite.ping.get,{$SATELLITE.PING.NODATA.TIMEOUT})=1
+              tags:
+                - tag: scope
+                  value: availability
+        - uuid: abced22217d0468382798208ff0024eb
+          name: 'Satellite: Organization name'
+          type: DEPENDENT
+          key: satellite.org.name
+          delay: '0'
+          history: 31d
+          trends: '0'
+          value_type: CHAR
+          description: Name of the monitored organization ({$SATELLITE.ORG.ID}).
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.name
+            - type: DISCARD_UNCHANGED_HEARTBEAT
+              parameters:
+                - 1d
+          master_item:
+            key: satellite.org.get
+          tags:
+            - tag: component
+              value: subscription
+        - uuid: 0b6d499895834cbbaf22a2057d497217
+          name: 'Satellite: Subscription manifest days remaining'
+          type: DEPENDENT
+          key: satellite.manifest.days_remaining
+          delay: '0'
+          history: 31d
+          value_type: FLOAT
+          description: Days until the subscription manifest of the organization expires (manifest_expire_days_remaining). Not supported if no manifest is imported.
+          preprocessing:
+            - type: JAVASCRIPT
+              parameters:
+                - |-
+                  // Input: GET /katello/api/organizations/N
+                  // Output: days until the subscription manifest expires.
+                  var org = JSON.parse(value);
+                  var days = org.manifest_expire_days_remaining;
+
+                  if (days !== null && days !== undefined && days !== '') {
+                      return parseInt(days, 10);
+                  }
+
+                  var s = org.manifest_expiration_date;
+                  if (s === null || s === undefined || s === '') {
+                      throw 'No subscription manifest information for organization ' + (org.name || org.id);
+                  }
+
+                  var m = String(s).match(/^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2}):(\d{2}))?/);
+                  if (!m) {
+                      throw 'Cannot parse manifest_expiration_date: ' + s;
+                  }
+
+                  var expires = Date.UTC(parseInt(m[1], 10), parseInt(m[2], 10) - 1, parseInt(m[3], 10),
+                      parseInt(m[4] || '0', 10), parseInt(m[5] || '0', 10), parseInt(m[6] || '0', 10));
+                  return Math.floor((expires - new Date().getTime()) / 86400000);
+          master_item:
+            key: satellite.org.get
+          tags:
+            - tag: component
+              value: subscription
+          triggers:
+            - uuid: 31b61c42c2044dd79aa6497e607d891c
+              expression: last(/Red Hat Satellite by HTTP/satellite.manifest.days_remaining)<{$SATELLITE.MANIFEST.EXPIRY.HIGH}
+              name: 'Satellite: Subscription manifest expires in less than {$SATELLITE.MANIFEST.EXPIRY.HIGH} days'
+              opdata: 'Days left: {ITEM.LASTVALUE1}'
+              priority: HIGH
+              description: Refresh the manifest (Content > Subscriptions > Manage Manifest > Refresh) or import a new one from the Red Hat Hybrid Cloud Console. An expired manifest stops syncing Red Hat content.
+              tags:
+                - tag: scope
+                  value: notice
+            - uuid: c6674ccea1784e79bc4243930ca2270e
+              expression: last(/Red Hat Satellite by HTTP/satellite.manifest.days_remaining)<{$SATELLITE.MANIFEST.EXPIRY.WARN}
+              name: 'Satellite: Subscription manifest expires in less than {$SATELLITE.MANIFEST.EXPIRY.WARN} days'
+              opdata: 'Days left: {ITEM.LASTVALUE1}'
+              priority: WARNING
+              description: Refresh the manifest (Content > Subscriptions > Manage Manifest > Refresh) before it expires.
+              dependencies:
+                - name: 'Satellite: Subscription manifest expires in less than {$SATELLITE.MANIFEST.EXPIRY.HIGH} days'
+                  expression: last(/Red Hat Satellite by HTTP/satellite.manifest.days_remaining)<{$SATELLITE.MANIFEST.EXPIRY.HIGH}
+              tags:
+                - tag: scope
+                  value: notice
+        - uuid: 5c702a42ee0d44dbb2ce1eff9acbe9fb
+          name: 'Satellite: Subscription manifest expiration date'
+          type: DEPENDENT
+          key: satellite.manifest.expires
+          delay: '0'
+          history: 31d
+          value_type: UNSIGNED
+          units: unixtime
+          description: Expiration date of the subscription manifest.
+          preprocessing:
+            - type: JAVASCRIPT
+              parameters:
+                - |-
+                  // Input: GET /katello/api/organizations/N
+                  // Output: manifest expiration as unixtime.
+                  var org = JSON.parse(value);
+                  var s = org.manifest_expiration_date;
+
+                  if (s === null || s === undefined || s === '') {
+                      throw 'No subscription manifest information for organization ' + (org.name || org.id);
+                  }
+
+                  var m = String(s).match(/^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2}):(\d{2}))?/);
+                  if (!m) {
+                      throw 'Cannot parse manifest_expiration_date: ' + s;
+                  }
+
+                  return Math.floor(Date.UTC(parseInt(m[1], 10), parseInt(m[2], 10) - 1, parseInt(m[3], 10),
+                      parseInt(m[4] || '0', 10), parseInt(m[5] || '0', 10), parseInt(m[6] || '0', 10)) / 1000);
+          master_item:
+            key: satellite.org.get
+          tags:
+            - tag: component
+              value: subscription
+        - uuid: a74da003e59a4599b68a6b5e87fbb0de
+          name: 'Satellite: Get repositories'
+          type: HTTP_AGENT
+          key: satellite.repos.get
+          delay: 15m
+          history: 1h
+          trends: '0'
+          value_type: TEXT
+          authtype: BASIC
+          username: '{$SATELLITE.USER}'
+          password: '{$SATELLITE.TOKEN}'
+          description: Library repositories of the organization with their last sync task, reduced by JavaScript to a compact object keyed by repository id.
+          timeout: 60s
+          url: https://{$SATELLITE.HOST}:{$SATELLITE.PORT}/katello/api/repositories
+          query_fields:
+            - name: organization_id
+              value: '{$SATELLITE.ORG.ID}'
+            - name: per_page
+              value: '{$SATELLITE.API.PER_PAGE}'
+          headers:
+            - name: Accept
+              value: application/json
+          verify_peer: 'YES'
+          verify_host: 'YES'
+          preprocessing:
+            - type: JAVASCRIPT
+              parameters:
+                - |-
+                  // Input: GET /katello/api/repositories?organization_id=N (Library repositories)
+                  // Output: compact JSON object keyed by repository id, used by LLD and dependent items.
+                  function toUnix(s) {
+                      if (s === null || s === undefined || s === '') {
+                          return null;
+                      }
+                      var m = String(s).match(/^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?\s*(Z|UTC|[+\-]\d{2}:?\d{2})?/);
+                      if (!m) {
+                          return null;
+                      }
+                      var t = Date.UTC(parseInt(m[1], 10), parseInt(m[2], 10) - 1, parseInt(m[3], 10),
+                          parseInt(m[4], 10), parseInt(m[5], 10), parseInt(m[6], 10)) / 1000;
+                      var tz = m[7];
+                      if (tz && tz !== 'Z' && tz !== 'UTC') {
+                          var sign = tz.charAt(0) === '-' ? -1 : 1;
+                          var d = tz.replace(/[+\-:]/g, '');
+                          t -= sign * (parseInt(d.substr(0, 2), 10) * 3600 + parseInt(d.substr(2, 2), 10) * 60);
+                      }
+                      return Math.floor(t);
+                  }
+
+                  // 0 success, 1 warning, 2 error, 3 cancelled, 4 pending/running, 5 unknown, 9 no task / never synced
+                  function resultCode(r) {
+                      var map = {success: 0, warning: 1, error: 2, cancelled: 3, pending: 4};
+                      if (r === null || r === undefined || r === '') {
+                          return 9;
+                      }
+                      return map.hasOwnProperty(r) ? map[r] : 5;
+                  }
+
+                  var data = JSON.parse(value);
+                  var repos = data.results || [];
+                  var out = {};
+
+                  for (var i = 0; i < repos.length; i++) {
+                      var r = repos[i];
+                      var product = r.product || {};
+                      var plan = product.sync_plan || {};
+                      var sync = r.last_sync || {};
+                      var ended = toUnix(sync.ended_at);
+                      var row = {
+                          id: r.id,
+                          name: r.name || '',
+                          label: r.label || '',
+                          product: product.name || '',
+                          sync_plan: plan.name || '',
+                          content_type: r.content_type || '',
+                          url: r.url || '',
+                          result: resultCode(sync.result),
+                          ended: ended === null ? 0 : ended
+                      };
+                      // Only a finished, successful sync updates "last successful sync".
+                      // Missing key => dependent item discards the value and keeps the previous one.
+                      if (sync.result === 'success' && ended !== null) {
+                          row.last_success = ended;
+                      }
+                      out[String(r.id)] = row;
+                  }
+
+                  return JSON.stringify(out);
+          tags:
+            - tag: component
+              value: raw
+        - uuid: daadea15876347bba933376e30795912
+          name: 'Satellite: Get content views'
+          type: HTTP_AGENT
+          key: satellite.cv.get
+          delay: 15m
+          history: 1h
+          trends: '0'
+          value_type: TEXT
+          authtype: BASIC
+          username: '{$SATELLITE.USER}'
+          password: '{$SATELLITE.TOKEN}'
+          description: Content views of the organization (without Default Organization View and rolling CVs), reduced by JavaScript to a compact object keyed by content view id.
+          timeout: 60s
+          url: https://{$SATELLITE.HOST}:{$SATELLITE.PORT}/katello/api/content_views
+          query_fields:
+            - name: organization_id
+              value: '{$SATELLITE.ORG.ID}'
+            - name: nondefault
+              value: 'true'
+            - name: per_page
+              value: '{$SATELLITE.API.PER_PAGE}'
+          headers:
+            - name: Accept
+              value: application/json
+          verify_peer: 'YES'
+          verify_host: 'YES'
+          preprocessing:
+            - type: JAVASCRIPT
+              parameters:
+                - |-
+                  // Input: GET /katello/api/content_views?organization_id=N&nondefault=true
+                  // Output: compact JSON object keyed by content view id.
+                  function toUnix(s) {
+                      if (s === null || s === undefined || s === '') {
+                          return null;
+                      }
+                      var m = String(s).match(/^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?\s*(Z|UTC|[+\-]\d{2}:?\d{2})?/);
+                      if (!m) {
+                          return null;
+                      }
+                      var t = Date.UTC(parseInt(m[1], 10), parseInt(m[2], 10) - 1, parseInt(m[3], 10),
+                          parseInt(m[4], 10), parseInt(m[5], 10), parseInt(m[6], 10)) / 1000;
+                      var tz = m[7];
+                      if (tz && tz !== 'Z' && tz !== 'UTC') {
+                          var sign = tz.charAt(0) === '-' ? -1 : 1;
+                          var d = tz.replace(/[+\-:]/g, '');
+                          t -= sign * (parseInt(d.substr(0, 2), 10) * 3600 + parseInt(d.substr(2, 2), 10) * 60);
+                      }
+                      return Math.floor(t);
+                  }
+
+                  // 0 success, 1 warning, 2 error, 3 cancelled, 4 pending/running, 5 unknown, 9 no task / never synced
+                  function resultCode(r) {
+                      var map = {success: 0, warning: 1, error: 2, cancelled: 3, pending: 4};
+                      if (r === null || r === undefined || r === '') {
+                          return 9;
+                      }
+                      return map.hasOwnProperty(r) ? map[r] : 5;
+                  }
+
+                  var data = JSON.parse(value);
+                  var cvs = data.results || [];
+                  var out = {};
+
+                  for (var i = 0; i < cvs.length; i++) {
+                      var cv = cvs[i];
+                      // Default Organization View and rolling content views are never published.
+                      if (cv['default'] === true || cv.rolling === true) {
+                          continue;
+                      }
+                      var task = cv.last_task || {};
+                      var np = cv.needs_publish;
+                      var version = cv.latest_version;
+                      out[String(cv.id)] = {
+                          id: cv.id,
+                          name: cv.name || '',
+                          label: cv.label || '',
+                          composite: cv.composite ? 1 : 0,
+                          latest_version: (version === null || version === undefined) ? '' : String(version),
+                          last_published: toUnix(cv.last_published) || 0,
+                          task_result: resultCode(task.result),
+                          task_started: toUnix(task.started_at) || 0,
+                          needs_publish: np === true ? 1 : (np === false ? 0 : 2)
+                      };
+                  }
+
+                  return JSON.stringify(out);
+          tags:
+            - tag: component
+              value: raw
+        - uuid: a4f500d6d6164e51a92f88d747f209dd
+          name: 'Satellite: Tasks paused'
+          type: HTTP_AGENT
+          key: satellite.tasks.paused
+          delay: 5m
+          value_type: UNSIGNED
+          authtype: BASIC
+          username: '{$SATELLITE.USER}'
+          password: '{$SATELLITE.TOKEN}'
+          description: 'Number of Foreman tasks matching {$SATELLITE.TASKS.PAUSED.SEARCH}. Paused tasks need manual action (Monitor > Satellite Tasks > Tasks: resume, skip or cancel).'
+          timeout: 30s
+          url: https://{$SATELLITE.HOST}:{$SATELLITE.PORT}/foreman_tasks/api/tasks
+          query_fields:
+            - name: search
+              value: '{$SATELLITE.TASKS.PAUSED.SEARCH}'
+            - name: per_page
+              value: '1'
+          headers:
+            - name: Accept
+              value: application/json
+          verify_peer: 'YES'
+          verify_host: 'YES'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.subtotal
+          tags:
+            - tag: component
+              value: tasks
+          triggers:
+            - uuid: 4dfcb9ead9bb40bdbf14552cfb8c8a20
+              expression: last(/Red Hat Satellite by HTTP/satellite.tasks.paused)>{$SATELLITE.TASKS.PAUSED.MAX}
+              name: 'Satellite: There are paused tasks'
+              opdata: 'Paused: {ITEM.LASTVALUE1}'
+              priority: AVERAGE
+              description: 'Foreman tasks are paused and waiting for an administrator. Check Monitor > Satellite Tasks > Tasks, search: state = paused.'
+              tags:
+                - tag: scope
+                  value: notice
+        - uuid: 1950eefcc8784d71a54b01e95ad044fd
+          name: 'Satellite: Tasks running too long'
+          type: HTTP_AGENT
+          key: satellite.tasks.long_running
+          delay: 5m
+          value_type: UNSIGNED
+          authtype: BASIC
+          username: '{$SATELLITE.USER}'
+          password: '{$SATELLITE.TOKEN}'
+          description: 'Number of Foreman tasks matching {$SATELLITE.TASKS.LONG_RUNNING.SEARCH} (default: running for more than 6 hours).'
+          timeout: 30s
+          url: https://{$SATELLITE.HOST}:{$SATELLITE.PORT}/foreman_tasks/api/tasks
+          query_fields:
+            - name: search
+              value: '{$SATELLITE.TASKS.LONG_RUNNING.SEARCH}'
+            - name: per_page
+              value: '1'
+          headers:
+            - name: Accept
+              value: application/json
+          verify_peer: 'YES'
+          verify_host: 'YES'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.subtotal
+          tags:
+            - tag: component
+              value: tasks
+          triggers:
+            - uuid: 7c1a4f8ebcb14465bb0e1efb5310a35c
+              expression: last(/Red Hat Satellite by HTTP/satellite.tasks.long_running)>{$SATELLITE.TASKS.LONG_RUNNING.MAX}
+              name: 'Satellite: Tasks are running longer than expected'
+              opdata: 'Tasks: {ITEM.LASTVALUE1}'
+              priority: WARNING
+              description: Some tasks have been running longer than the threshold defined in {$SATELLITE.TASKS.LONG_RUNNING.SEARCH}. They may be stuck (check Dynflow, Pulp workers).
+              tags:
+                - tag: scope
+                  value: performance
+        - uuid: 4f054fd497d541eeb3b7062f604f0dc8
+          name: 'Satellite: Tasks failed'
+          type: HTTP_AGENT
+          key: satellite.tasks.failed
+          delay: 5m
+          value_type: UNSIGNED
+          authtype: BASIC
+          username: '{$SATELLITE.USER}'
+          password: '{$SATELLITE.TOKEN}'
+          description: 'Number of Foreman tasks matching {$SATELLITE.TASKS.FAILED.SEARCH} (default: result error, finished in the last 24 hours).'
+          timeout: 30s
+          url: https://{$SATELLITE.HOST}:{$SATELLITE.PORT}/foreman_tasks/api/tasks
+          query_fields:
+            - name: search
+              value: '{$SATELLITE.TASKS.FAILED.SEARCH}'
+            - name: per_page
+              value: '1'
+          headers:
+            - name: Accept
+              value: application/json
+          verify_peer: 'YES'
+          verify_host: 'YES'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.subtotal
+          tags:
+            - tag: component
+              value: tasks
+          triggers:
+            - uuid: 02ccaea3dd154da89a65ed69f17c02b6
+              expression: last(/Red Hat Satellite by HTTP/satellite.tasks.failed)>{$SATELLITE.TASKS.FAILED.MAX}
+              name: 'Satellite: Failed tasks detected'
+              opdata: 'Failed: {ITEM.LASTVALUE1}'
+              priority: WARNING
+              description: Foreman tasks finished with result error in the window defined by {$SATELLITE.TASKS.FAILED.SEARCH}. The problem resolves itself when they leave the window.
+              tags:
+                - tag: scope
+                  value: notice
+        - uuid: a2c1f0bbf2e44d1b86818e2a43d22ce9
+          name: 'Satellite: Remote execution jobs failed'
+          type: HTTP_AGENT
+          key: satellite.rex.failed
+          delay: 5m
+          value_type: UNSIGNED
+          authtype: BASIC
+          username: '{$SATELLITE.USER}'
+          password: '{$SATELLITE.TOKEN}'
+          description: 'Number of job invocations matching {$SATELLITE.REX.FAILED.SEARCH} (default: failed, started in the last 24 hours). Includes Ansible roles run by remote execution after provisioning.'
+          timeout: 30s
+          url: https://{$SATELLITE.HOST}:{$SATELLITE.PORT}/api/job_invocations
+          query_fields:
+            - name: search
+              value: '{$SATELLITE.REX.FAILED.SEARCH}'
+            - name: per_page
+              value: '1'
+          headers:
+            - name: Accept
+              value: application/json
+          verify_peer: 'YES'
+          verify_host: 'YES'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.subtotal
+          tags:
+            - tag: component
+              value: remote-execution
+          triggers:
+            - uuid: e70d1958cb894a688064a9d9380f2e8d
+              expression: last(/Red Hat Satellite by HTTP/satellite.rex.failed)>{$SATELLITE.REX.FAILED.MAX}
+              name: 'Satellite: Failed remote execution jobs detected'
+              opdata: 'Failed jobs: {ITEM.LASTVALUE1}'
+              priority: WARNING
+              description: 'Remote execution jobs failed. Check Monitor > Jobs, search: {$SATELLITE.REX.FAILED.SEARCH}.'
+              tags:
+                - tag: scope
+                  value: notice
+        - uuid: 837c5bb0bddb4fbaa3ab133e8633ab30
+          name: 'Satellite: Hosts total'
+          type: HTTP_AGENT
+          key: satellite.hosts.total
+          delay: 30m
+          value_type: UNSIGNED
+          authtype: BASIC
+          username: '{$SATELLITE.USER}'
+          password: '{$SATELLITE.TOKEN}'
+          description: Number of hosts in the organization visible to {$SATELLITE.USER}.
+          timeout: 30s
+          url: https://{$SATELLITE.HOST}:{$SATELLITE.PORT}/api/hosts
+          query_fields:
+            - name: organization_id
+              value: '{$SATELLITE.ORG.ID}'
+            - name: thin
+              value: 'true'
+            - name: per_page
+              value: '1'
+          headers:
+            - name: Accept
+              value: application/json
+          verify_peer: 'YES'
+          verify_host: 'YES'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.subtotal
+          tags:
+            - tag: component
+              value: hosts
+        - uuid: 0bb108d0258141ffbdf6b7b8798eb0c7
+          name: 'Satellite: Hosts not checking in'
+          type: HTTP_AGENT
+          key: satellite.hosts.no_checkin
+          delay: 30m
+          value_type: UNSIGNED
+          authtype: BASIC
+          username: '{$SATELLITE.USER}'
+          password: '{$SATELLITE.TOKEN}'
+          description: 'Number of registered hosts matching {$SATELLITE.HOSTS.NO_CHECKIN.SEARCH} (default: last subscription-manager check-in older than 24 hours).'
+          timeout: 30s
+          url: https://{$SATELLITE.HOST}:{$SATELLITE.PORT}/api/hosts
+          query_fields:
+            - name: organization_id
+              value: '{$SATELLITE.ORG.ID}'
+            - name: thin
+              value: 'true'
+            - name: search
+              value: '{$SATELLITE.HOSTS.NO_CHECKIN.SEARCH}'
+            - name: per_page
+              value: '1'
+          headers:
+            - name: Accept
+              value: application/json
+          verify_peer: 'YES'
+          verify_host: 'YES'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.subtotal
+          tags:
+            - tag: component
+              value: hosts
+          triggers:
+            - uuid: dd54e449b9804153b969320961ae3ea9
+              expression: last(/Red Hat Satellite by HTTP/satellite.hosts.no_checkin)>{$SATELLITE.HOSTS.NO_CHECKIN.MAX}
+              name: 'Satellite: Hosts are not checking in'
+              opdata: 'Hosts: {ITEM.LASTVALUE1}'
+              priority: WARNING
+              description: 'Registered hosts have not checked in to Satellite. Find them in Hosts > All Hosts with search: {$SATELLITE.HOSTS.NO_CHECKIN.SEARCH}. Check rhsmcertd, network and the host itself.'
+              tags:
+                - tag: scope
+                  value: availability
+        - uuid: 5e5977e2a5cc431eb4f5fac0fd2d9320
+          name: 'Satellite: Hosts errata status: Security errata needed'
+          type: HTTP_AGENT
+          key: satellite.hosts.errata_status[security_needed]
+          delay: 30m
+          value_type: UNSIGNED
+          authtype: BASIC
+          username: '{$SATELLITE.USER}'
+          password: '{$SATELLITE.TOKEN}'
+          description: Number of hosts with errata status "security_needed".
+          timeout: 30s
+          url: https://{$SATELLITE.HOST}:{$SATELLITE.PORT}/api/hosts
+          query_fields:
+            - name: organization_id
+              value: '{$SATELLITE.ORG.ID}'
+            - name: thin
+              value: 'true'
+            - name: search
+              value: errata_status = security_needed
+            - name: per_page
+              value: '1'
+          headers:
+            - name: Accept
+              value: application/json
+          verify_peer: 'YES'
+          verify_host: 'YES'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.subtotal
+          tags:
+            - tag: component
+              value: errata
+        - uuid: 8e12e6ceec4a4ebaac6d7aca334cb309
+          name: 'Satellite: Hosts errata status: Errata needed (no security)'
+          type: HTTP_AGENT
+          key: satellite.hosts.errata_status[errata_needed]
+          delay: 30m
+          value_type: UNSIGNED
+          authtype: BASIC
+          username: '{$SATELLITE.USER}'
+          password: '{$SATELLITE.TOKEN}'
+          description: Number of hosts with errata status "errata_needed".
+          timeout: 30s
+          url: https://{$SATELLITE.HOST}:{$SATELLITE.PORT}/api/hosts
+          query_fields:
+            - name: organization_id
+              value: '{$SATELLITE.ORG.ID}'
+            - name: thin
+              value: 'true'
+            - name: search
+              value: errata_status = errata_needed
+            - name: per_page
+              value: '1'
+          headers:
+            - name: Accept
+              value: application/json
+          verify_peer: 'YES'
+          verify_host: 'YES'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.subtotal
+          tags:
+            - tag: component
+              value: errata
+        - uuid: 701c8b84eba14ee680606cca68749b98
+          name: 'Satellite: Hosts errata status: Up to date'
+          type: HTTP_AGENT
+          key: satellite.hosts.errata_status[updated]
+          delay: 30m
+          value_type: UNSIGNED
+          authtype: BASIC
+          username: '{$SATELLITE.USER}'
+          password: '{$SATELLITE.TOKEN}'
+          description: Number of hosts with errata status "updated".
+          timeout: 30s
+          url: https://{$SATELLITE.HOST}:{$SATELLITE.PORT}/api/hosts
+          query_fields:
+            - name: organization_id
+              value: '{$SATELLITE.ORG.ID}'
+            - name: thin
+              value: 'true'
+            - name: search
+              value: errata_status = updated
+            - name: per_page
+              value: '1'
+          headers:
+            - name: Accept
+              value: application/json
+          verify_peer: 'YES'
+          verify_host: 'YES'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.subtotal
+          tags:
+            - tag: component
+              value: errata
+        - uuid: ff19d21bbc8140f3aceae30a639a14e2
+          name: 'Satellite: Hosts errata status: Unknown'
+          type: HTTP_AGENT
+          key: satellite.hosts.errata_status[unknown]
+          delay: 30m
+          value_type: UNSIGNED
+          authtype: BASIC
+          username: '{$SATELLITE.USER}'
+          password: '{$SATELLITE.TOKEN}'
+          description: Number of hosts with errata status "unknown".
+          timeout: 30s
+          url: https://{$SATELLITE.HOST}:{$SATELLITE.PORT}/api/hosts
+          query_fields:
+            - name: organization_id
+              value: '{$SATELLITE.ORG.ID}'
+            - name: thin
+              value: 'true'
+            - name: search
+              value: errata_status = unknown
+            - name: per_page
+              value: '1'
+          headers:
+            - name: Accept
+              value: application/json
+          verify_peer: 'YES'
+          verify_host: 'YES'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.subtotal
+          tags:
+            - tag: component
+              value: errata
+        - uuid: 44c9264bb63a4efc973865207689c246
+          name: 'Satellite: Installable errata: Security'
+          type: HTTP_AGENT
+          key: satellite.errata.installable[security]
+          delay: 30m
+          value_type: UNSIGNED
+          authtype: BASIC
+          username: '{$SATELLITE.USER}'
+          password: '{$SATELLITE.TOKEN}'
+          description: Number of distinct security errata installable on at least one host (available in the host content view and lifecycle environment).
+          timeout: 30s
+          url: https://{$SATELLITE.HOST}:{$SATELLITE.PORT}/katello/api/errata
+          query_fields:
+            - name: organization_id
+              value: '{$SATELLITE.ORG.ID}'
+            - name: errata_restrict_installable
+              value: 'true'
+            - name: search
+              value: type = security
+            - name: per_page
+              value: '1'
+          headers:
+            - name: Accept
+              value: application/json
+          verify_peer: 'YES'
+          verify_host: 'YES'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.subtotal
+          tags:
+            - tag: component
+              value: errata
+        - uuid: 1fc52a004bbc4fd3b8becacc00353c3a
+          name: 'Satellite: Installable errata: Bugfix'
+          type: HTTP_AGENT
+          key: satellite.errata.installable[bugfix]
+          delay: 30m
+          value_type: UNSIGNED
+          authtype: BASIC
+          username: '{$SATELLITE.USER}'
+          password: '{$SATELLITE.TOKEN}'
+          description: Number of distinct bugfix errata installable on at least one host (available in the host content view and lifecycle environment).
+          timeout: 30s
+          url: https://{$SATELLITE.HOST}:{$SATELLITE.PORT}/katello/api/errata
+          query_fields:
+            - name: organization_id
+              value: '{$SATELLITE.ORG.ID}'
+            - name: errata_restrict_installable
+              value: 'true'
+            - name: search
+              value: type = bugfix
+            - name: per_page
+              value: '1'
+          headers:
+            - name: Accept
+              value: application/json
+          verify_peer: 'YES'
+          verify_host: 'YES'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.subtotal
+          tags:
+            - tag: component
+              value: errata
+        - uuid: a1aa3a7f41214bceb983f92a9a6e7aa0
+          name: 'Satellite: Installable errata: Enhancement'
+          type: HTTP_AGENT
+          key: satellite.errata.installable[enhancement]
+          delay: 30m
+          value_type: UNSIGNED
+          authtype: BASIC
+          username: '{$SATELLITE.USER}'
+          password: '{$SATELLITE.TOKEN}'
+          description: Number of distinct enhancement errata installable on at least one host (available in the host content view and lifecycle environment).
+          timeout: 30s
+          url: https://{$SATELLITE.HOST}:{$SATELLITE.PORT}/katello/api/errata
+          query_fields:
+            - name: organization_id
+              value: '{$SATELLITE.ORG.ID}'
+            - name: errata_restrict_installable
+              value: 'true'
+            - name: search
+              value: type = enhancement
+            - name: per_page
+              value: '1'
+          headers:
+            - name: Accept
+              value: application/json
+          verify_peer: 'YES'
+          verify_host: 'YES'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.subtotal
+          tags:
+            - tag: component
+              value: errata
+        - uuid: f2e1deee817242d48b3b250b26a5dfb9
+          name: 'Satellite: Installable errata: Critical severity'
+          type: HTTP_AGENT
+          key: satellite.errata.installable[critical]
+          delay: 30m
+          value_type: UNSIGNED
+          authtype: BASIC
+          username: '{$SATELLITE.USER}'
+          password: '{$SATELLITE.TOKEN}'
+          description: Number of distinct critical severity errata installable on at least one host (available in the host content view and lifecycle environment).
+          timeout: 30s
+          url: https://{$SATELLITE.HOST}:{$SATELLITE.PORT}/katello/api/errata
+          query_fields:
+            - name: organization_id
+              value: '{$SATELLITE.ORG.ID}'
+            - name: errata_restrict_installable
+              value: 'true'
+            - name: search
+              value: severity = Critical
+            - name: per_page
+              value: '1'
+          headers:
+            - name: Accept
+              value: application/json
+          verify_peer: 'YES'
+          verify_host: 'YES'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.subtotal
+          tags:
+            - tag: component
+              value: errata
+          triggers:
+            - uuid: 0e225202fe974c6b8c100820faef5b20
+              expression: last(/Red Hat Satellite by HTTP/satellite.errata.installable[critical])>{$SATELLITE.ERRATA.CRITICAL.MAX}
+              name: 'Satellite: More than {$SATELLITE.ERRATA.CRITICAL.MAX} installable Critical errata'
+              opdata: 'Critical errata: {ITEM.LASTVALUE1}'
+              priority: WARNING
+              description: 'Hosts are missing Critical errata that are already available in their content view and lifecycle environment. Content > Errata, filter Installable, search: severity = Critical.'
+              tags:
+                - tag: scope
+                  value: security
+        - uuid: 3ebf8086302b43639a210b178646d2d9
+          name: 'Satellite: Get HTTPS certificate'
+          type: ZABBIX_PASSIVE
+          key: web.certificate.get[{$SATELLITE.HOST},{$SATELLITE.PORT}]
+          delay: 1h
+          history: 1h
+          trends: '0'
+          value_type: TEXT
+          description: Zabbix agent 2 (passive) on the Satellite host reads the HTTPS certificate presented on {$SATELLITE.HOST}:{$SATELLITE.PORT} and validates it against the system trust store.
+          tags:
+            - tag: component
+              value: raw
+        - uuid: 757f2003df874e2c8e5d861a9b97b84d
+          name: 'Satellite: HTTPS certificate validation result'
+          type: DEPENDENT
+          key: satellite.cert.validation
+          delay: '0'
+          history: 31d
+          trends: '0'
+          value_type: CHAR
+          description: valid, valid-but-self-signed or invalid.
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.result.value
+            - type: DISCARD_UNCHANGED_HEARTBEAT
+              parameters:
+                - 6h
+          master_item:
+            key: web.certificate.get[{$SATELLITE.HOST},{$SATELLITE.PORT}]
+          tags:
+            - tag: component
+              value: certificate
+          triggers:
+            - uuid: 1b338267c6de40d884f9cc71b0539c33
+              expression: find(/Red Hat Satellite by HTTP/satellite.cert.validation,,"like","invalid")=1
+              name: 'Satellite: HTTPS certificate is invalid'
+              priority: AVERAGE
+              description: 'Certificate validation failed on the Satellite host. See item "HTTPS certificate validation message". If the AD CS root CA is missing from /etc/pki/ca-trust on the Satellite host this also fires: add it with update-ca-trust.'
+              tags:
+                - tag: scope
+                  value: security
+        - uuid: a33c71fe9b7e4641a3d1013ef8db4755
+          name: 'Satellite: HTTPS certificate validation message'
+          type: DEPENDENT
+          key: satellite.cert.validation_message
+          delay: '0'
+          history: 31d
+          trends: '0'
+          value_type: CHAR
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.result.message
+            - type: DISCARD_UNCHANGED_HEARTBEAT
+              parameters:
+                - 6h
+          master_item:
+            key: web.certificate.get[{$SATELLITE.HOST},{$SATELLITE.PORT}]
+          tags:
+            - tag: component
+              value: certificate
+        - uuid: 97ac97d686a6462ab702c7a0de5eabcf
+          name: 'Satellite: HTTPS certificate expires on'
+          type: DEPENDENT
+          key: satellite.cert.not_after
+          delay: '0'
+          history: 31d
+          value_type: UNSIGNED
+          units: unixtime
+          description: Certificate notAfter date.
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.x509.not_after.timestamp
+          master_item:
+            key: web.certificate.get[{$SATELLITE.HOST},{$SATELLITE.PORT}]
+          tags:
+            - tag: component
+              value: certificate
+          triggers:
+            - uuid: 30417b45aa0242bfa4ea4832b3cf566d
+              expression: (last(/Red Hat Satellite by HTTP/satellite.cert.not_after)-now())/86400<{$SATELLITE.CERT.EXPIRY.HIGH}
+              name: 'Satellite: HTTPS certificate expires in less than {$SATELLITE.CERT.EXPIRY.HIGH} days'
+              opdata: 'Expires: {ITEM.LASTVALUE1}'
+              priority: HIGH
+              description: Renew the Satellite server certificate in AD CS and deploy it with satellite-installer (--certs-server-cert, --certs-server-key, --certs-server-ca-cert, --certs-update-server).
+              tags:
+                - tag: scope
+                  value: notice
+            - uuid: bddeda8e328e4fefb91ef28396100128
+              expression: (last(/Red Hat Satellite by HTTP/satellite.cert.not_after)-now())/86400<{$SATELLITE.CERT.EXPIRY.WARN}
+              name: 'Satellite: HTTPS certificate expires in less than {$SATELLITE.CERT.EXPIRY.WARN} days'
+              opdata: 'Expires: {ITEM.LASTVALUE1}'
+              priority: WARNING
+              description: Plan renewal of the Satellite server certificate.
+              dependencies:
+                - name: 'Satellite: HTTPS certificate expires in less than {$SATELLITE.CERT.EXPIRY.HIGH} days'
+                  expression: (last(/Red Hat Satellite by HTTP/satellite.cert.not_after)-now())/86400<{$SATELLITE.CERT.EXPIRY.HIGH}
+              tags:
+                - tag: scope
+                  value: notice
+      discovery_rules:
+        - uuid: b45e304e6aee497f8a72863ce4b83f02
+          name: Content views discovery
+          type: DEPENDENT
+          key: satellite.cv.discovery
+          delay: '0'
+          filter:
+            evaltype: AND
+            conditions:
+              - macro: '{#CV.NAME}'
+                value: '{$SATELLITE.LLD.CV.NAME.MATCHES}'
+                formulaid: A
+              - macro: '{#CV.NAME}'
+                value: '{$SATELLITE.LLD.CV.NAME.NOT_MATCHES}'
+                operator: NOT_MATCHES_REGEX
+                formulaid: B
+          description: Discovers content views (composite and regular) except Default Organization View and rolling CVs.
+          item_prototypes:
+            - uuid: 356f9b182d8248a6a71f094c2e9c84c1
+              name: 'Satellite: CV "{#CV.NAME}": Last task result'
+              type: DEPENDENT
+              key: satellite.cv.task.result[{#CV.ID}]
+              delay: '0'
+              history: 31d
+              value_type: UNSIGNED
+              description: Result of the latest publish/promote/remove task of the content view.
+              valuemap:
+                name: Satellite task result
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - $['{#CV.ID}'].task_result
+              master_item:
+                key: satellite.cv.get
+              tags:
+                - tag: component
+                  value: content-view
+                - tag: content-view
+                  value: '{#CV.NAME}'
+              trigger_prototypes:
+                - uuid: b672fd17322443be98b3f0969d7e3268
+                  expression: last(/Red Hat Satellite by HTTP/satellite.cv.task.result[{#CV.ID}])=2
+                  name: 'Satellite: CV "{#CV.NAME}": last publish/promote task failed'
+                  priority: AVERAGE
+                  description: The latest publish or promotion of the content view ended with an error. Hosts in later lifecycle environments may not receive new content. Check Content > Lifecycle > Content Views > {#CV.NAME} > History.
+                  tags:
+                    - tag: scope
+                      value: notice
+            - uuid: fae06d7982b54378befe0d7373dc9af2
+              name: 'Satellite: CV "{#CV.NAME}": Latest version'
+              type: DEPENDENT
+              key: satellite.cv.latest_version[{#CV.ID}]
+              delay: '0'
+              history: 31d
+              trends: '0'
+              value_type: CHAR
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - $['{#CV.ID}'].latest_version
+                - type: DISCARD_UNCHANGED_HEARTBEAT
+                  parameters:
+                    - 1d
+              master_item:
+                key: satellite.cv.get
+              tags:
+                - tag: component
+                  value: content-view
+                - tag: content-view
+                  value: '{#CV.NAME}'
+            - uuid: 8051878841684ceeb4a7255e50f5899b
+              name: 'Satellite: CV "{#CV.NAME}": Last published'
+              type: DEPENDENT
+              key: satellite.cv.last_published[{#CV.ID}]
+              delay: '0'
+              history: 31d
+              value_type: UNSIGNED
+              units: unixtime
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - $['{#CV.ID}'].last_published
+                - type: IN_RANGE
+                  parameters:
+                    - '1'
+                    - '4102444800'
+                  error_handler: DISCARD_VALUE
+              master_item:
+                key: satellite.cv.get
+              tags:
+                - tag: component
+                  value: content-view
+                - tag: content-view
+                  value: '{#CV.NAME}'
+            - uuid: ad86f52de2a940abad9b2df8a8c9bfad
+              name: 'Satellite: CV "{#CV.NAME}": Needs publish'
+              type: DEPENDENT
+              key: satellite.cv.needs_publish[{#CV.ID}]
+              delay: '0'
+              history: 31d
+              value_type: UNSIGNED
+              description: 'Katello needs_publish flag: Yes when repositories changed after the last publish.'
+              valuemap:
+                name: Satellite needs publish
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - $['{#CV.ID}'].needs_publish
+              master_item:
+                key: satellite.cv.get
+              tags:
+                - tag: component
+                  value: content-view
+                - tag: content-view
+                  value: '{#CV.NAME}'
+          master_item:
+            key: satellite.cv.get
+          preprocessing:
+            - type: JAVASCRIPT
+              parameters:
+                - |-
+                  var data = JSON.parse(value);
+                  var lld = [];
+
+                  for (var id in data) {
+                      if (data.hasOwnProperty(id)) {
+                          var cv = data[id];
+                          lld.push({
+                              '{#CV.ID}': String(cv.id),
+                              '{#CV.NAME}': cv.name,
+                              '{#CV.LABEL}': cv.label,
+                              '{#CV.COMPOSITE}': String(cv.composite)
+                          });
+                      }
+                  }
+
+                  return JSON.stringify(lld);
+            - type: DISCARD_UNCHANGED_HEARTBEAT
+              parameters:
+                - 1h
+        - uuid: 9360401260de416a8e521a29e96fe3be
+          name: Repositories discovery
+          type: DEPENDENT
+          key: satellite.repos.discovery
+          delay: '0'
+          filter:
+            evaltype: AND
+            conditions:
+              - macro: '{#REPO.NAME}'
+                value: '{$SATELLITE.LLD.REPO.NAME.MATCHES}'
+                formulaid: A
+              - macro: '{#REPO.NAME}'
+                value: '{$SATELLITE.LLD.REPO.NAME.NOT_MATCHES}'
+                operator: NOT_MATCHES_REGEX
+                formulaid: B
+              - macro: '{#PRODUCT}'
+                value: '{$SATELLITE.LLD.REPO.PRODUCT.MATCHES}'
+                formulaid: C
+              - macro: '{#PRODUCT}'
+                value: '{$SATELLITE.LLD.REPO.PRODUCT.NOT_MATCHES}'
+                operator: NOT_MATCHES_REGEX
+                formulaid: D
+              - macro: '{#SYNC_PLAN}'
+                value: '{$SATELLITE.LLD.REPO.SYNC_PLAN.MATCHES}'
+                formulaid: E
+              - macro: '{#REPO.URL}'
+                value: .+
+                formulaid: F
+          description: Discovers Library repositories that have an upstream URL and belong to a product with a sync plan (see {$SATELLITE.LLD.REPO.*} macros).
+          item_prototypes:
+            - uuid: ffbf533c3287419492c368bb9a7b5336
+              name: 'Satellite: Repo "{#REPO.NAME}" ({#PRODUCT}): Last sync result'
+              type: DEPENDENT
+              key: satellite.repo.sync.result[{#REPO.ID}]
+              delay: '0'
+              history: 31d
+              value_type: UNSIGNED
+              description: Result of the latest sync task of repository {#REPO.LABEL}.
+              valuemap:
+                name: Satellite task result
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - $['{#REPO.ID}'].result
+              master_item:
+                key: satellite.repos.get
+              tags:
+                - tag: component
+                  value: repository
+                - tag: repository
+                  value: '{#REPO.NAME}'
+                - tag: product
+                  value: '{#PRODUCT}'
+              trigger_prototypes:
+                - uuid: 69a9031150a348f8b38704f4b31b5caf
+                  expression: last(/Red Hat Satellite by HTTP/satellite.repo.sync.result[{#REPO.ID}])=2
+                  name: 'Satellite: Repo "{#REPO.NAME}" ({#PRODUCT}): last sync failed'
+                  priority: INFO
+                  description: The latest sync of the repository ended with an error. A single failed night is informational only; the Average problem fires after {$SATELLITE.REPO.SYNC.MAX_AGE} without a successful sync. Check Content > Sync Status or the task in Monitor > Satellite Tasks.
+                  tags:
+                    - tag: scope
+                      value: notice
+            - uuid: 873aa944f86b4263a1045d109ff52b52
+              name: 'Satellite: Repo "{#REPO.NAME}" ({#PRODUCT}): Last sync finished'
+              type: DEPENDENT
+              key: satellite.repo.sync.ended[{#REPO.ID}]
+              delay: '0'
+              history: 31d
+              value_type: UNSIGNED
+              units: unixtime
+              description: End time of the latest sync task (any result).
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - $['{#REPO.ID}'].ended
+                - type: IN_RANGE
+                  parameters:
+                    - '1'
+                    - '4102444800'
+                  error_handler: DISCARD_VALUE
+              master_item:
+                key: satellite.repos.get
+              tags:
+                - tag: component
+                  value: repository
+                - tag: repository
+                  value: '{#REPO.NAME}'
+                - tag: product
+                  value: '{#PRODUCT}'
+            - uuid: ede2009144104c42a987ede2c42154b5
+              name: 'Satellite: Repo "{#REPO.NAME}" ({#PRODUCT}): Last successful sync'
+              type: DEPENDENT
+              key: satellite.repo.sync.last_success[{#REPO.ID}]
+              delay: '0'
+              history: 31d
+              value_type: UNSIGNED
+              units: unixtime
+              description: End time of the latest successful sync. Failed syncs do not update this item, so it keeps the time of the last success.
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - $['{#REPO.ID}'].last_success
+                  error_handler: DISCARD_VALUE
+              master_item:
+                key: satellite.repos.get
+              tags:
+                - tag: component
+                  value: repository
+                - tag: repository
+                  value: '{#REPO.NAME}'
+                - tag: product
+                  value: '{#PRODUCT}'
+              trigger_prototypes:
+                - uuid: be44fb2d03b542e2ab76e695854327f3
+                  expression: now()-last(/Red Hat Satellite by HTTP/satellite.repo.sync.last_success[{#REPO.ID}])>{$SATELLITE.REPO.SYNC.MAX_AGE:"{#REPO.LABEL}"}
+                  name: 'Satellite: Repo "{#REPO.NAME}" ({#PRODUCT}): no successful sync for more than {$SATELLITE.REPO.SYNC.MAX_AGE:"{#REPO.LABEL}"}'
+                  opdata: 'Last success: {ITEM.LASTVALUE1}'
+                  priority: AVERAGE
+                  description: The repository has not been synced successfully for longer than the threshold. Check the sync plan, the latest sync task and the upstream URL / CDN connectivity. The threshold can be overridden per repository with a context macro (macro SATELLITE.REPO.SYNC.MAX_AGE with the repository label {#REPO.LABEL} as context).
+                  tags:
+                    - tag: scope
+                      value: notice
+          master_item:
+            key: satellite.repos.get
+          preprocessing:
+            - type: JAVASCRIPT
+              parameters:
+                - |-
+                  var data = JSON.parse(value);
+                  var lld = [];
+
+                  for (var id in data) {
+                      if (data.hasOwnProperty(id)) {
+                          var r = data[id];
+                          lld.push({
+                              '{#REPO.ID}': String(r.id),
+                              '{#REPO.NAME}': r.name,
+                              '{#REPO.LABEL}': r.label,
+                              '{#PRODUCT}': r.product,
+                              '{#SYNC_PLAN}': r.sync_plan,
+                              '{#CONTENT_TYPE}': r.content_type,
+                              '{#REPO.URL}': r.url
+                          });
+                      }
+                  }
+
+                  return JSON.stringify(lld);
+            - type: DISCARD_UNCHANGED_HEARTBEAT
+              parameters:
+                - 1h
+        - uuid: 4120fb2574fe4306898adaf321ded93b
+          name: Katello services discovery
+          type: DEPENDENT
+          key: satellite.services.discovery
+          delay: '0'
+          description: Discovers Katello backend services reported by /api/ping (candlepin, candlepin_auth, foreman_tasks, katello_events, pulp3, pulp3_content, ...).
+          item_prototypes:
+            - uuid: 861b8936a3184f49afb35fb9b9bee071
+              name: 'Satellite: Service [{#SERVICE}]: Status'
+              type: DEPENDENT
+              key: satellite.service.status[{#SERVICE}]
+              delay: '0'
+              history: 7d
+              value_type: UNSIGNED
+              valuemap:
+                name: Satellite service status
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - $.results.katello.services['{#SERVICE}'].status
+                - type: JAVASCRIPT
+                  parameters:
+                    - 'return String(value).toLowerCase() === ''ok'' ? 1 : 0;'
+              master_item:
+                key: satellite.ping.get
+              tags:
+                - tag: component
+                  value: health
+                - tag: service
+                  value: '{#SERVICE}'
+              trigger_prototypes:
+                - uuid: d997884a37e1415399c844c75ea6745a
+                  expression: last(/Red Hat Satellite by HTTP/satellite.service.status[{#SERVICE}])=0
+                  name: 'Satellite: Service [{#SERVICE}] is FAIL'
+                  priority: HIGH
+                  description: 'Katello reports backend service {#SERVICE} as FAIL in /api/ping. On the Satellite host run: hammer ping; satellite-maintain service status.'
+                  tags:
+                    - tag: scope
+                      value: availability
+            - uuid: 125128d53db1499caab3f11c46ae691a
+              name: 'Satellite: Service [{#SERVICE}]: Response time'
+              type: DEPENDENT
+              key: satellite.service.response_time[{#SERVICE}]
+              delay: '0'
+              history: 7d
+              value_type: FLOAT
+              units: s
+              description: Time Katello needed to check the service.
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - $.results.katello.services['{#SERVICE}'].duration_ms
+                  error_handler: DISCARD_VALUE
+                - type: MULTIPLIER
+                  parameters:
+                    - '0.001'
+              master_item:
+                key: satellite.ping.get
+              tags:
+                - tag: component
+                  value: health
+                - tag: service
+                  value: '{#SERVICE}'
+          master_item:
+            key: satellite.ping.get
+          preprocessing:
+            - type: JAVASCRIPT
+              parameters:
+                - |-
+                  var data = JSON.parse(value);
+                  var results = data.results || {};
+                  var katello = results.katello || {};
+                  var services = katello.services || {};
+                  var lld = [];
+
+                  for (var name in services) {
+                      if (services.hasOwnProperty(name)) {
+                          lld.push({'{#SERVICE}': name});
+                      }
+                  }
+
+                  return JSON.stringify(lld);
+            - type: DISCARD_UNCHANGED_HEARTBEAT
+              parameters:
+                - 1h
+      tags:
+        - tag: class
+          value: software
+        - tag: target
+          value: satellite
+      macros:
+        - macro: '{$SATELLITE.HOST}'
+          value: satellite.example.com
+          description: Satellite FQDN. Must match the HTTPS certificate (CN/SAN).
+        - macro: '{$SATELLITE.PORT}'
+          value: '443'
+          description: Satellite HTTPS port.
+        - macro: '{$SATELLITE.USER}'
+          value: zabbix-monitor
+          description: Local Satellite user (Viewer role) used for API calls.
+        - macro: '{$SATELLITE.TOKEN}'
+          type: SECRET_TEXT
+          description: Personal Access Token of {$SATELLITE.USER}. Set on the host as a secret macro.
+        - macro: '{$SATELLITE.ORG.ID}'
+          value: '1'
+          description: Numeric id of the monitored organization.
+        - macro: '{$SATELLITE.API.PER_PAGE}'
+          value: '1000'
+          description: Page size for repository and content view lists.
+        - macro: '{$SATELLITE.PING.NODATA.TIMEOUT}'
+          value: 10m
+          description: Problem if /api/ping returns no data for this long.
+        - macro: '{$SATELLITE.API.NODATA.TIMEOUT}'
+          value: 30m
+          description: Problem if authenticated API calls return no data for this long.
+        - macro: '{$SATELLITE.REPO.SYNC.MAX_AGE}'
+          value: 50h
+          description: 'Maximum time since the last successful repository sync. Supports context: {$SATELLITE.REPO.SYNC.MAX_AGE:"<repo label>"}.'
+        - macro: '{$SATELLITE.LLD.REPO.NAME.MATCHES}'
+          value: .*
+          description: Discover only repositories whose name matches.
+        - macro: '{$SATELLITE.LLD.REPO.NAME.NOT_MATCHES}'
+          value: CHANGE_IF_NEEDED
+          description: Skip repositories whose name matches.
+        - macro: '{$SATELLITE.LLD.REPO.PRODUCT.MATCHES}'
+          value: .*
+          description: Discover only repositories of products whose name matches.
+        - macro: '{$SATELLITE.LLD.REPO.PRODUCT.NOT_MATCHES}'
+          value: CHANGE_IF_NEEDED
+          description: Skip repositories of products whose name matches.
+        - macro: '{$SATELLITE.LLD.REPO.SYNC_PLAN.MATCHES}'
+          value: .+
+          description: Sync plan name filter. Default .+ = only products with a sync plan. Set .* to include products without one.
+        - macro: '{$SATELLITE.LLD.CV.NAME.MATCHES}'
+          value: .*
+          description: Discover only content views whose name matches.
+        - macro: '{$SATELLITE.LLD.CV.NAME.NOT_MATCHES}'
+          value: CHANGE_IF_NEEDED
+          description: Skip content views whose name matches.
+        - macro: '{$SATELLITE.TASKS.PAUSED.SEARCH}'
+          value: state = paused
+          description: Foreman tasks search for paused tasks.
+        - macro: '{$SATELLITE.TASKS.PAUSED.MAX}'
+          value: '0'
+          description: Problem if more paused tasks than this.
+        - macro: '{$SATELLITE.TASKS.LONG_RUNNING.SEARCH}'
+          value: state = running and started_at < "6 hours ago"
+          description: Foreman tasks search for tasks running too long.
+        - macro: '{$SATELLITE.TASKS.LONG_RUNNING.MAX}'
+          value: '0'
+          description: Problem if more long-running tasks than this.
+        - macro: '{$SATELLITE.TASKS.FAILED.SEARCH}'
+          value: result = error and ended_at > "24 hours ago"
+          description: Foreman tasks search for failed tasks.
+        - macro: '{$SATELLITE.TASKS.FAILED.MAX}'
+          value: '0'
+          description: Problem if more failed tasks than this.
+        - macro: '{$SATELLITE.REX.FAILED.SEARCH}'
+          value: status = failed and started_at > "24 hours ago"
+          description: Job invocations search for failed remote execution jobs.
+        - macro: '{$SATELLITE.REX.FAILED.MAX}'
+          value: '0'
+          description: Problem if more failed jobs than this.
+        - macro: '{$SATELLITE.HOSTS.NO_CHECKIN.SEARCH}'
+          value: last_checkin < "24 hours ago"
+          description: Hosts search for hosts that stopped checking in.
+        - macro: '{$SATELLITE.HOSTS.NO_CHECKIN.MAX}'
+          value: '0'
+          description: Problem if more hosts without check-in than this.
+        - macro: '{$SATELLITE.ERRATA.CRITICAL.MAX}'
+          value: '10'
+          description: Problem if more installable Critical errata than this.
+        - macro: '{$SATELLITE.MANIFEST.EXPIRY.WARN}'
+          value: '30'
+          description: Warning when the manifest expires in fewer days.
+        - macro: '{$SATELLITE.MANIFEST.EXPIRY.HIGH}'
+          value: '7'
+          description: High when the manifest expires in fewer days.
+        - macro: '{$SATELLITE.CERT.EXPIRY.WARN}'
+          value: '30'
+          description: Warning when the HTTPS certificate expires in fewer days.
+        - macro: '{$SATELLITE.CERT.EXPIRY.HIGH}'
+          value: '7'
+          description: High when the HTTPS certificate expires in fewer days.
+      valuemaps:
+        - uuid: b653e9863c05450d87abe925590db2d3
+          name: Satellite database state
+          mappings:
+            - value: '0'
+              newvalue: Inactive
+            - value: '1'
+              newvalue: Active
+        - uuid: 9cb6fbe7f9df422cbf339b0f90b5c043
+          name: Satellite needs publish
+          mappings:
+            - value: '0'
+              newvalue: 'No'
+            - value: '1'
+              newvalue: 'Yes'
+            - value: '2'
+              newvalue: Unknown
+        - uuid: f1141358271d4d96bb8eee1b5ec7e9b1
+          name: Satellite service status
+          mappings:
+            - value: '0'
+              newvalue: FAIL
+            - value: '1'
+              newvalue: OK
+        - uuid: 33258249ccce482db722c5c4e1803812
+          name: Satellite task result
+          mappings:
+            - value: '0'
+              newvalue: success
+            - value: '1'
+              newvalue: warning
+            - value: '2'
+              newvalue: error
+            - value: '3'
+              newvalue: cancelled
+            - value: '4'
+              newvalue: pending/running
+            - value: '5'
+              newvalue: unknown
+            - value: '9'
+              newvalue: no task / never synced
+        - uuid: 7bd9eca8d4334247b056fa2724e9403e
+          name: Service state
+          mappings:
+            - value: '0'
+              newvalue: Down
+            - value: '1'
+              newvalue: Up
+  graphs:
+    - uuid: 057881a8785f45ef9df6a9103a8bd079
+      name: 'Satellite: Hosts by errata status'
+      type: STACKED
+      graph_items:
+        - color: F63100
+          item:
+            host: Red Hat Satellite by HTTP
+            key: satellite.hosts.errata_status[security_needed]
+        - sortorder: '1'
+          color: FFAB00
+          item:
+            host: Red Hat Satellite by HTTP
+            key: satellite.hosts.errata_status[errata_needed]
+        - sortorder: '2'
+          color: 199C0D
+          item:
+            host: Red Hat Satellite by HTTP
+            key: satellite.hosts.errata_status[updated]
+        - sortorder: '3'
+          color: 0080FF
+          item:
+            host: Red Hat Satellite by HTTP
+            key: satellite.hosts.errata_status[unknown]
+    - uuid: 7202a273cdde4d16b93dfe270eeb42d8
+      name: 'Satellite: Installable errata'
+      graph_items:
+        - drawtype: GRADIENT_LINE
+          color: F63100
+          item:
+            host: Red Hat Satellite by HTTP
+            key: satellite.errata.installable[critical]
+        - sortorder: '1'
+          drawtype: SINGLE_LINE
+          color: FFAB00
+          item:
+            host: Red Hat Satellite by HTTP
+            key: satellite.errata.installable[security]
+        - sortorder: '2'
+          drawtype: SINGLE_LINE
+          color: 199C0D
+          item:
+            host: Red Hat Satellite by HTTP
+            key: satellite.errata.installable[bugfix]
+        - sortorder: '3'
+          drawtype: SINGLE_LINE
+          color: 0080FF
+          item:
+            host: Red Hat Satellite by HTTP
+            key: satellite.errata.installable[enhancement]
+    - uuid: d4f3f70f3b3344f9a24828d3cb2cbb17
+      name: 'Satellite: Tasks and jobs'
+      graph_items:
+        - drawtype: GRADIENT_LINE
+          color: F63100
+          item:
+            host: Red Hat Satellite by HTTP
+            key: satellite.tasks.failed
+        - sortorder: '1'
+          drawtype: SINGLE_LINE
+          color: FFAB00
+          item:
+            host: Red Hat Satellite by HTTP
+            key: satellite.tasks.paused
+        - sortorder: '2'
+          drawtype: SINGLE_LINE
+          color: 199C0D
+          item:
+            host: Red Hat Satellite by HTTP
+            key: satellite.tasks.long_running
+        - sortorder: '3'
+          drawtype: SINGLE_LINE
+          color: 0080FF
+          item:
+            host: Red Hat Satellite by HTTP
+            key: satellite.rex.failed

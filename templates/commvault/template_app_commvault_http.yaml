@@ -1,0 +1,3325 @@
+zabbix_export:
+  version: '7.0'
+  template_groups:
+  - uuid: a571c0d144b14fd4a87a9d9b2aa9fcd6
+    name: Templates/Applications
+  templates:
+  - uuid: de81e64ed8df4202864a59d49150706c
+    template: Commvault by HTTP
+    name: Commvault by HTTP
+    description: |
+      Monitors Commvault (11.40+) through the REST API with two Script items - no agent on the CommServe.
+
+      Jobs (every {$CV.JOBS.INTERVAL}): per-VM backups (VSA child jobs), VM groups, agent subclients (FS, databases; split into data/log/synthfull classes) and admin jobs (Aux Copy, DR Backup, Data Aging, Data/DDB Verification, Space Reclamation). Triggers: last job failed/killed, completed with errors, no successful job within RPO, job running or waiting too long.
+      Infrastructure (every {$CV.INFRA.INTERVAL}): MediaAgent status, client network readiness, disk storage pool utilization.
+
+      Setup:
+      1. Create a read-only Commvault user for the API.
+      2. Make sure the Zabbix server/proxy trusts the Command Center TLS certificate (system CA store).
+      3. Set {$CV.API.URL}, {$CV.API.USERNAME}, {$CV.API.PASSWORD} on the host and link this template.
+      See README.md for permissions, macros, RPO tuning and troubleshooting.
+
+      Template version: 8.0-1
+    vendor:
+      name: Custom
+      version: 8.0-1
+    groups:
+    - name: Templates/Applications
+    items:
+    - uuid: 942905ae23c34bb887b305bdf4d221f0
+      name: 'Commvault: Get job data'
+      type: SCRIPT
+      key: cv.jobs.get
+      delay: '{$CV.JOBS.INTERVAL}'
+      history: '0'
+      value_type: TEXT
+      trends: '0'
+      params: |
+        /*
+         * Commvault by HTTP - job collector.
+         * Runs as a Zabbix Script item (Duktape engine, ES5 only).
+         *
+         * Flow: POST /Login -> GET /VM (VM inventory, optional) -> GET /Job (backup jobs)
+         *       -> GET /Job (admin jobs) -> POST /Logout.
+         * Output: compact JSON with per-entity status used by dependent items and LLD rules.
+         *
+         * Entities:
+         *   vms      - one per VM (VSA Indexing V2 child jobs; inventory fallback for V1)
+         *   vmgroups - one per VM group (subclient of a hypervisor) and backup level class
+         *   agents   - one per agent subclient (FS, databases, ...) and backup level class
+         *   admin    - one per admin operation (Aux Copy, DR Backup, Data Aging, ...) and storage policy
+         *
+         * Backup level classes: data (full/incr/diff), log (transaction/archive log), synthfull.
+         */
+        var CV = {
+            url: '',
+            proxy: '',
+            token: null,
+            req: null,
+            pageSize: 1000,
+            maxPages: 50,
+            cweAsSuccess: true,
+            loginTime: 0,
+            now: Math.floor(Date.now() / 1000),
+            warnings: []
+        };
+
+        function str(v) {
+            return (v === undefined || v === null) ? '' : String(v);
+        }
+
+        function num(v) {
+            var n = parseFloat(v);
+            return isNaN(n) ? 0 : n;
+        }
+
+        function truncate(s, n) {
+            s = str(s);
+            return s.length > n ? s.substring(0, n) + '...' : s;
+        }
+
+        function cleanText(s) {
+            return truncate(str(s).replace(/<br\s*\/?>/gi, ' ').replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim(), 400);
+        }
+
+        // Safe for item keys and JSONPath filters: [A-Za-z0-9_.-] only.
+        function slug(s) {
+            var out = str(s).replace(/[^A-Za-z0-9_.\-]+/g, '_').replace(/^_+|_+$/g, '').substring(0, 120);
+            return out === '' ? 'none' : out;
+        }
+
+        // Safe inside a quoted user macro context (no double quotes or backslashes).
+        function ctxSafe(s) {
+            return str(s).replace(/["\\]/g, '_');
+        }
+
+        function parseDuration(v, name) {
+            var m = str(v).trim().match(/^(\d+)\s*([smhdw]?)$/i),
+                mult = {'': 1, 's': 1, 'm': 60, 'h': 3600, 'd': 86400, 'w': 604800};
+
+            if (!m) {
+                throw 'Invalid time period in parameter "' + name + '": "' + v + '"';
+            }
+            return parseInt(m[1], 10) * mult[m[2].toLowerCase()];
+        }
+
+        function intParam(v, def, name) {
+            var s = str(v).trim(), n;
+
+            if (s === '') {
+                return def;
+            }
+            n = parseInt(s, 10);
+            if (isNaN(n) || n <= 0) {
+                throw 'Invalid integer in parameter "' + name + '": "' + v + '"';
+            }
+            return n;
+        }
+
+        function http(method, path, body, headers) {
+            var req, url = CV.url + path, resp, code, i, data;
+
+            if (CV.req === null) {
+                CV.req = new HttpRequest();
+                if (CV.proxy !== '') {
+                    CV.req.setProxy(CV.proxy);
+                }
+            }
+            req = CV.req;
+            req.clearHeader();
+            req.addHeader('Accept: application/json');
+            req.addHeader('Content-Type: application/json');
+            if (CV.token) {
+                req.addHeader('Authtoken: ' + CV.token);
+            }
+            for (i = 0; headers && i < headers.length; i++) {
+                req.addHeader(headers[i]);
+            }
+
+            data = (body === undefined || body === null) ? '' : JSON.stringify(body);
+            if (method === 'GET') {
+                resp = req.get(url);
+            }
+            else if (method === 'POST') {
+                resp = req.post(url, data);
+            }
+            else {
+                resp = req.customRequest(method, url, data);
+            }
+
+            code = req.getStatus();
+            if (code < 200 || code >= 300) {
+                throw method + ' ' + path + ' returned HTTP ' + code + (resp ? ': ' + truncate(cleanText(resp), 300) : '');
+            }
+            if (resp === null || resp === undefined || str(resp).trim() === '') {
+                return {};
+            }
+            try {
+                return JSON.parse(resp);
+            }
+            catch (e) {
+                throw method + ' ' + path + ': response is not valid JSON: ' + truncate(cleanText(resp), 200);
+            }
+        }
+
+        // Some Commvault endpoints report errors with HTTP 200 and an error code in the body.
+        function checkApiError(r, path) {
+            var code = 0, msg = '';
+
+            if (r && typeof r.errorCode === 'number' && r.errorCode !== 0) {
+                code = r.errorCode;
+                msg = r.errorMessage || r.errorString || '';
+            }
+            else if (r && r.error && typeof r.error.errorCode === 'number' && r.error.errorCode !== 0) {
+                code = r.error.errorCode;
+                msg = r.error.errorMessage || r.error.errorString || '';
+            }
+            if (code !== 0) {
+                throw path + ': API error ' + code + (msg ? ' - ' + cleanText(msg) : '');
+            }
+        }
+
+        function login(user, password, domain) {
+            var body = {username: user, password: btoa(password)}, t0 = Date.now(), r, reason = '';
+
+            if (domain !== '') {
+                body.domain = domain;
+            }
+            r = http('POST', '/Login', body);
+            CV.loginTime = (Date.now() - t0) / 1000;
+            if (!r || !r.token) {
+                if (r && r.errList && r.errList.length) {
+                    reason = r.errList[0].errLogMessage || r.errList[0].errorMessage || JSON.stringify(r.errList[0]);
+                }
+                throw 'Login failed for user "' + user + '"' + (reason ? ': ' + cleanText(reason) : ' (no token in response)');
+            }
+            CV.token = r.token;
+        }
+
+        function logout() {
+            if (!CV.token) {
+                return;
+            }
+            try {
+                http('POST', '/Logout', null);
+            }
+            catch (e) {
+                Zabbix.log(4, '[Commvault] Logout failed: ' + e);
+            }
+            CV.token = null;
+        }
+
+        function fetchJobs(lookback, filter, label) {
+            var path = '/Job?jobCategory=All&completedJobLookupTime=' + lookback + (filter !== '' ? '&jobFilter=' + filter : ''),
+                jobs = [], seen = {}, offset = 0, page = 0, total = -1, added, r, list, i, s;
+
+            while (page < CV.maxPages) {
+                r = http('GET', path, null, ['limit: ' + CV.pageSize, 'offset: ' + offset]);
+                checkApiError(r, '/Job');
+                list = r.jobs || [];
+                added = 0;
+                for (i = 0; i < list.length; i++) {
+                    s = list[i] && list[i].jobSummary;
+                    if (s && s.jobId !== undefined && !seen[s.jobId]) {
+                        seen[s.jobId] = true;
+                        jobs.push(s);
+                        added++;
+                    }
+                }
+                if (typeof r.totalRecordsWithoutPaging === 'number') {
+                    total = r.totalRecordsWithoutPaging;
+                }
+                offset += list.length;
+                page++;
+
+                if (list.length === 0 || added === 0) {
+                    break;
+                }
+                if (total >= 0 ? offset >= total : list.length < CV.pageSize) {
+                    break;
+                }
+            }
+            if (total > jobs.length && page >= CV.maxPages) {
+                CV.warnings.push(label + ': job list truncated at ' + jobs.length + ' of ' + total
+                    + ' records (raise macro CV.API.MAX_PAGES or CV.API.PAGE_SIZE)');
+            }
+            return jobs;
+        }
+
+        function fetchVmInventory() {
+            var vms = [], seen = {}, page = 0, total = -1, added, r, list, i, id;
+
+            while (page < CV.maxPages) {
+                r = http('GET', '/VM', null, ['PagingInfo: ' + page + ',' + CV.pageSize]);
+                checkApiError(r, '/VM');
+                list = r.vmStatusInfoList || [];
+                added = 0;
+                for (i = 0; i < list.length; i++) {
+                    id = str(list[i].strGUID) || str(list[i].client && list[i].client.clientName) || str(list[i].name);
+                    if (id !== '' && !seen[id]) {
+                        seen[id] = true;
+                        vms.push(list[i]);
+                        added++;
+                    }
+                }
+                if (typeof r.totalRecords === 'number') {
+                    total = r.totalRecords;
+                }
+                page++;
+                if (list.length === 0 || added === 0) {
+                    break;
+                }
+                if (total >= 0 ? vms.length >= total : list.length < CV.pageSize) {
+                    break;
+                }
+            }
+            return vms;
+        }
+
+        /* ---------- job classification ---------- */
+
+        var ACTIVE_RE = /^(running|waiting|pending|queued|suspend|interrupt|kill pending)/i;
+
+        function isActive(status) {
+            return ACTIVE_RE.test(str(status).trim());
+        }
+
+        /*
+         * Finished job status code (value map "Commvault job status"):
+         * 0 Completed, 1 Completed w/ warnings, 2 Completed w/ errors, 3 Committed,
+         * 4 Failed, 5 Failed to Start, 6 Killed, 7 Other.
+         */
+        function statusCode(status) {
+            var s = str(status).trim().toLowerCase();
+
+            if (s === 'completed') {
+                return 0;
+            }
+            if (s.indexOf('completed') === 0) {
+                if (s.indexOf('error') !== -1) {
+                    return 2;
+                }
+                if (s.indexOf('warning') !== -1) {
+                    return 1;
+                }
+                return 2;
+            }
+            if (s.indexOf('committed') === 0) {
+                return 3;
+            }
+            if (s.indexOf('failed to start') === 0) {
+                return 5;
+            }
+            if (s.indexOf('failed') === 0 || s.indexOf('abnormal') === 0) {
+                return 4;
+            }
+            if (s.indexOf('kill') !== -1) {
+                return 6;
+            }
+            return 7;
+        }
+
+        function isSuccess(code) {
+            return code === 0 || code === 1 || (CV.cweAsSuccess && code === 2);
+        }
+
+        function jobEnd(j) {
+            var e = num(j.jobEndTime), s = num(j.jobStartTime), el = num(j.jobElapsedTime);
+
+            if (e > 0) {
+                return e;
+            }
+            if (s > 0 && el > 0) {
+                return s + el;
+            }
+            return num(j.lastUpdateTime) || s;
+        }
+
+        function levelClass(j) {
+            var l = (str(j.backupLevelName) + ' ' + str(j.localizedBackupLevelName)).toLowerCase();
+
+            if (l.indexOf('log') !== -1) {
+                return 'log';
+            }
+            if (l.indexOf('synth') !== -1) {
+                return 'synthfull';
+            }
+            return 'data';
+        }
+
+        function jobInfo(j) {
+            var parts = ['Job ' + str(j.jobId)],
+                op = str(j.localizedOperationName || j.jobType),
+                lvl = str(j.localizedBackupLevelName || j.backupLevelName);
+
+            if (op !== '') {
+                parts.push(op);
+            }
+            if (lvl !== '') {
+                parts.push(lvl);
+            }
+            parts.push(str(j.localizedStatus || j.localizedstatus || j.status));
+            if (isActive(j.status) && j.percentComplete !== undefined) {
+                parts.push(num(j.percentComplete) + '%');
+            }
+            if (str(j.pendingReason) !== '') {
+                parts.push(cleanText(j.pendingReason));
+            }
+            return truncate(parts.join(' | '), 500);
+        }
+
+        function isDefaultName(s) {
+            return s === '' || /^(default|defaultbackupset|defaultinstancename|defaultinstance|default instance)$/i.test(s);
+        }
+
+        /* ---------- entity aggregation ---------- */
+
+        function Store() {
+            this.map = {};
+            this.keys = [];
+        }
+
+        Store.prototype.get = function (key, attrs) {
+            var e = this.map[key];
+
+            if (!e) {
+                e = {key: key, attrs: attrs, last: null, lastSuccess: 0, runMax: -1, runInfo: '', waiting: 0, waitInfo: ''};
+                this.map[key] = e;
+                this.keys.push(key);
+            }
+            return e;
+        };
+
+        Store.prototype.list = function () {
+            var out = [], i;
+
+            for (i = 0; i < this.keys.length; i++) {
+                out.push(entityOut(this.map[this.keys[i]]));
+            }
+            return out;
+        };
+
+        function addJob(e, j) {
+            var st = str(j.status).trim(), id = num(j.jobId), start = num(j.jobStartTime), rt, end, code;
+
+            if (isActive(st)) {
+                if (/^running/i.test(st)) {
+                    rt = start > 0 ? Math.max(0, CV.now - start) : num(j.jobElapsedTime);
+                    if (rt > e.runMax) {
+                        e.runMax = rt;
+                        e.runInfo = jobInfo(j);
+                    }
+                }
+                else {
+                    e.waiting = 1;
+                    if (e.waitInfo === '') {
+                        e.waitInfo = jobInfo(j);
+                    }
+                }
+                return;
+            }
+
+            end = jobEnd(j);
+            code = statusCode(st);
+            if (e.last === null || end > e.last.end || (end === e.last.end && id > e.last.id)) {
+                e.last = {end: end, code: code, id: id, info: jobInfo(j)};
+            }
+            if (isSuccess(code) && end > e.lastSuccess) {
+                e.lastSuccess = end;
+            }
+        }
+
+        function entityOut(e) {
+            var o = {}, k;
+
+            for (k in e.attrs) {
+                if (e.attrs.hasOwnProperty(k)) {
+                    o[k] = e.attrs[k];
+                }
+            }
+            o.key = e.key;
+            if (e.last !== null) {
+                o.last_status = e.last.code;
+                o.last_end = e.last.end;
+                o.last_job_id = e.last.id;
+                o.last_info = e.last.info;
+            }
+            if (e.lastSuccess > 0) {
+                o.last_success = e.lastSuccess;
+            }
+            o.active_runtime = e.runMax > 0 ? e.runMax : 0;
+            o.active_waiting = e.waiting;
+            o.active_info = e.runInfo !== '' ? e.runInfo : e.waitInfo;
+            return o;
+        }
+
+        // Display names end up in trigger names (max 255 chars), keep them short.
+        function dispName(s) {
+            return truncate(s, 150);
+        }
+
+        function vmAttrs(r) {
+            return {name: dispName(r.name), client: r.client, group: r.group, hypervisor: r.hypervisor,
+                context: ctxSafe(dispName(r.name))};
+        }
+
+        // Job counters for the overview graphs: top-level jobs only (VM child jobs are skipped).
+        function countTop(summary, job) {
+            var st = str(job.status), c;
+
+            if (isActive(st)) {
+                if (/^running/i.test(st.trim())) {
+                    summary.active.running++;
+                }
+                else {
+                    summary.active.waiting++;
+                }
+                return;
+            }
+            if (jobEnd(job) < CV.now - 86400) {
+                return;
+            }
+            c = statusCode(st);
+            summary.finished_24h.total++;
+            if (c === 0) {
+                summary.finished_24h.completed++;
+            }
+            else if (c === 1) {
+                summary.finished_24h.warnings++;
+            }
+            else if (c === 2 || c === 3) {
+                summary.finished_24h.errors++;
+            }
+            else if (c === 4 || c === 5) {
+                summary.finished_24h.failed++;
+            }
+            else if (c === 6) {
+                summary.finished_24h.killed++;
+            }
+            else {
+                summary.finished_24h.other++;
+            }
+        }
+
+        function countProblems(list, acc) {
+            var i, c;
+
+            for (i = 0; i < list.length; i++) {
+                c = list[i].last_status;
+                if (c >= 4 && c <= 6) {
+                    acc.failed++;
+                }
+                else if (c === 2 || c === 3) {
+                    acc.cwe++;
+                }
+            }
+        }
+
+        /* ---------- main ---------- */
+
+        var result = {
+            api: {status: 0, error: '', login_time: 0, collect_time: 0},
+            warnings: ''
+        };
+
+        try {
+            var p = JSON.parse(value),
+                filterRe = /^[A-Za-z0-9_,]*$/,
+                backupLookback, adminLookback, backupFilter, adminFilter, vmMaxAge,
+                vmInventory = [], backupJobs, adminJobs = null,
+                vmIndex = {}, vmRecs = [], vmStore = new Store(), groupStore = new Store(),
+                agentStore = new Store(), adminStore = new Store(),
+                summary = {
+                    finished_24h: {total: 0, completed: 0, warnings: 0, errors: 0, failed: 0, killed: 0, other: 0},
+                    active: {running: 0, waiting: 0},
+                    jobs_fetched: {backup: 0, admin: 0},
+                    problems: {failed: 0, cwe: 0}
+                },
+                i, j, v, sc, rec, key, name, cls, app, clientName, inst, bset, scName, op, sp, spId, isChild, top, e, code, end, t0;
+
+            t0 = Date.now();
+            CV.url = str(p.url).trim().replace(/\/+$/, '');
+            CV.proxy = str(p.proxy).trim();
+            if (!/^https?:\/\/\S+$/i.test(CV.url)) {
+                throw 'Invalid API URL "' + CV.url + '" - set macro CV.API.URL, e.g. https://commserve.example.com/commandcenter/api';
+            }
+            if (str(p.username) === '' || str(p.password) === '') {
+                throw 'API credentials are not set - fill in macros CV.API.USERNAME and CV.API.PASSWORD';
+            }
+            CV.pageSize = intParam(p.page_size, 1000, 'page_size');
+            CV.maxPages = intParam(p.max_pages, 50, 'max_pages');
+            CV.cweAsSuccess = str(p.cwe_as_success).trim() !== '0';
+            backupLookback = parseDuration(p.backup_lookback, 'backup_lookback');
+            adminLookback = parseDuration(p.admin_lookback, 'admin_lookback');
+            vmMaxAge = parseDuration(p.vm_max_age, 'vm_max_age');
+            backupFilter = str(p.backup_filter).replace(/\s+/g, '');
+            adminFilter = str(p.admin_filter).replace(/\s+/g, '');
+            if (!filterRe.test(backupFilter) || !filterRe.test(adminFilter)) {
+                throw 'Job filters may contain only letters, digits, "_" and "," - check macros CV.JOBS.BACKUP.FILTER / CV.JOBS.ADMIN.FILTER';
+            }
+
+            login(str(p.username), str(p.password), str(p.domain).trim());
+
+            // 1. VM inventory (non-fatal): maps VM client names -> VMs, fallback for VSA Indexing V1.
+            if (str(p.vm_inventory).trim() === '1') {
+                try {
+                    vmInventory = fetchVmInventory();
+                }
+                catch (e1) {
+                    CV.warnings.push('VM inventory (/VM): ' + e1);
+                }
+            }
+            for (i = 0; i < vmInventory.length; i++) {
+                v = vmInventory[i];
+                if (v.isDeleted === true) {
+                    continue;
+                }
+                clientName = str(v.client && v.client.clientName) || str(v.name);
+                if (clientName === '') {
+                    continue;
+                }
+                rec = {
+                    key: str(v.strGUID) !== '' ? slug(str(v.strGUID).toLowerCase()) : 'vm_' + slug(clientName),
+                    name: str(v.name) || clientName,
+                    client: clientName,
+                    group: str(v.subclientName),
+                    hypervisor: str(v.pseudoClient && v.pseudoClient.clientName),
+                    invEnd: num(v.bkpEndTime),
+                    jobs: 0
+                };
+                vmIndex[clientName.toLowerCase()] = rec;
+                if (rec.name.toLowerCase() !== clientName.toLowerCase() && !vmIndex[rec.name.toLowerCase()]) {
+                    vmIndex[rec.name.toLowerCase()] = rec;
+                }
+                vmRecs.push(rec);
+            }
+
+            // 2. Backup jobs (fatal on error).
+            backupJobs = fetchJobs(backupLookback, backupFilter, 'Backup jobs');
+            summary.jobs_fetched.backup = backupJobs.length;
+
+            // 3. Admin jobs (non-fatal).
+            if (adminFilter !== '') {
+                try {
+                    adminJobs = fetchJobs(adminLookback, adminFilter, 'Admin jobs');
+                    summary.jobs_fetched.admin = adminJobs.length;
+                }
+                catch (e2) {
+                    CV.warnings.push('Admin jobs: ' + e2);
+                }
+            }
+
+            for (i = 0; i < backupJobs.length; i++) {
+                j = backupJobs[i];
+                sc = j.subclient || {};
+                clientName = str(sc.clientName) || str(j.destClientName) || str(j.destinationClient && j.destinationClient.clientName);
+                app = str(j.appTypeName) || str(sc.appName);
+                cls = levelClass(j);
+                top = true;
+
+                if (/virtual server/i.test(app)) {
+                    rec = vmIndex[clientName.toLowerCase()];
+                    isChild = num(j.vsaParentJobID) > 0 || rec !== undefined;
+
+                    if (isChild) {
+                        // VM child job (Indexing V2): per-VM status uses data-class jobs only.
+                        top = false;
+                        if (cls === 'data' && clientName !== '') {
+                            if (rec === undefined) {
+                                rec = {key: 'vm_' + slug(clientName), name: clientName, client: clientName, group: '',
+                                    hypervisor: '', invEnd: 0, jobs: 0};
+                                vmIndex[clientName.toLowerCase()] = rec;
+                                vmRecs.push(rec);
+                            }
+                            rec.jobs++;
+                            addJob(vmStore.get(rec.key, vmAttrs(rec)), j);
+                        }
+                    }
+                    else {
+                        // VM group job (parent "VM Admin" job, or VSA Indexing V1 job).
+                        scName = str(sc.subclientName || j.subclientName) || 'default';
+                        bset = str(sc.backupsetName || j.backupSetName);
+                        key = 'vg_' + (num(sc.subclientId) > 0 ? sc.subclientId : slug(clientName + '_' + bset + '_' + scName)) + '_' + cls;
+                        name = dispName(clientName + ' / ' + (isDefaultName(bset) ? '' : bset + ' / ') + scName) + ' [' + cls + ']';
+                        addJob(groupStore.get(key, {name: name, hypervisor: clientName, group: scName, cls: cls,
+                            context: ctxSafe(name)}), j);
+                    }
+                }
+                else {
+                    inst = str(sc.instanceName);
+                    bset = str(sc.backupsetName || j.backupSetName);
+                    scName = str(sc.subclientName || j.subclientName) || 'default';
+                    key = 'sc_' + (num(sc.subclientId) > 0 ? sc.subclientId : slug([clientName, app, inst, bset, scName].join('_'))) + '_' + cls;
+                    name = dispName(clientName + ' / ' + (app !== '' ? app : 'Unknown agent')
+                        + (isDefaultName(inst) ? '' : ' / ' + inst)
+                        + (isDefaultName(bset) ? '' : ' / ' + bset)
+                        + ' / ' + scName) + ' [' + cls + ']';
+                    addJob(agentStore.get(key, {name: name, client: clientName, app: app, instance: inst, backupset: bset,
+                        subclient: scName, cls: cls, context: ctxSafe(name)}), j);
+                }
+
+                if (top) {
+                    countTop(summary, j);
+                }
+            }
+
+            // VMs without child jobs in the window: inventory-only (VSA Indexing V1 or idle VMs).
+            for (i = 0; i < vmRecs.length; i++) {
+                rec = vmRecs[i];
+                if (rec.jobs > 0) {
+                    continue;
+                }
+                if (rec.invEnd > 0 && rec.invEnd >= CV.now - vmMaxAge) {
+                    e = vmStore.get(rec.key, vmAttrs(rec));
+                    if (rec.invEnd > e.lastSuccess) {
+                        e.lastSuccess = rec.invEnd;
+                    }
+                }
+            }
+
+            if (adminJobs !== null) {
+                for (i = 0; i < adminJobs.length; i++) {
+                    j = adminJobs[i];
+                    op = str(j.localizedOperationName || j.jobType) || 'Unknown operation';
+                    sp = str(j.storagePolicy && j.storagePolicy.storagePolicyName);
+                    spId = num(j.storagePolicy && j.storagePolicy.storagePolicyId);
+                    key = 'adm_' + slug(op.toLowerCase()) + '_' + (spId > 0 ? spId : (sp !== '' ? slug(sp) : 'all'));
+                    name = dispName(op + (sp !== '' ? ' / ' + sp : ''));
+                    addJob(adminStore.get(key, {name: name, operation: op, policy: sp, context: ctxSafe(name)}), j);
+                    countTop(summary, j);
+                }
+            }
+
+            result.vms = vmStore.list();
+            result.vmgroups = groupStore.list();
+            result.agents = agentStore.list();
+            if (adminJobs !== null) {
+                result.admin = adminStore.list();
+            }
+
+            countProblems(result.vms, summary.problems);
+            countProblems(result.vmgroups, summary.problems);
+            countProblems(result.agents, summary.problems);
+            if (adminJobs !== null) {
+                countProblems(result.admin, summary.problems);
+            }
+            summary.entities = {
+                vm: result.vms.length,
+                vmgroup: result.vmgroups.length,
+                agent: result.agents.length,
+                admin: adminJobs !== null ? result.admin.length : 0
+            };
+            summary.vm_inventory = vmRecs.length;
+            result.summary = summary;
+            result.api.status = 1;
+            result.api.login_time = CV.loginTime;
+            result.api.collect_time = (Date.now() - t0) / 1000;
+        }
+        catch (err) {
+            result.api.status = 0;
+            result.api.error = truncate(str(err), 1000);
+            result.api.login_time = CV.loginTime;
+            Zabbix.log(3, '[Commvault] Job collection failed: ' + err);
+        }
+        finally {
+            logout();
+        }
+
+        result.warnings = CV.warnings.join('; ');
+        return JSON.stringify(result);
+      description: Logs in to the Commvault REST API, reads the VM inventory, backup jobs and admin jobs and returns a per-entity summary used by dependent items and discovery rules.
+      timeout: '{$CV.API.TIMEOUT}'
+      parameters:
+      - name: url
+        value: '{$CV.API.URL}'
+      - name: username
+        value: '{$CV.API.USERNAME}'
+      - name: password
+        value: '{$CV.API.PASSWORD}'
+      - name: domain
+        value: '{$CV.API.DOMAIN}'
+      - name: proxy
+        value: '{$CV.API.PROXY}'
+      - name: page_size
+        value: '{$CV.API.PAGE_SIZE}'
+      - name: max_pages
+        value: '{$CV.API.MAX_PAGES}'
+      - name: backup_lookback
+        value: '{$CV.JOBS.BACKUP.LOOKBACK}'
+      - name: admin_lookback
+        value: '{$CV.JOBS.ADMIN.LOOKBACK}'
+      - name: backup_filter
+        value: '{$CV.JOBS.BACKUP.FILTER}'
+      - name: admin_filter
+        value: '{$CV.JOBS.ADMIN.FILTER}'
+      - name: vm_inventory
+        value: '{$CV.VM.INVENTORY.ENABLED}'
+      - name: vm_max_age
+        value: '{$CV.VM.INVENTORY.MAX_AGE}'
+      - name: cwe_as_success
+        value: '{$CV.RPO.CWE_AS_SUCCESS}'
+      tags:
+      - tag: component
+        value: raw
+    - uuid: f7b8c391724345cfaf603df2c1efac3a
+      name: 'Commvault: Get infrastructure data'
+      type: SCRIPT
+      key: cv.infra.get
+      delay: '{$CV.INFRA.INTERVAL}'
+      history: '0'
+      value_type: TEXT
+      trends: '0'
+      params: |
+        /*
+         * Commvault by HTTP - infrastructure collector.
+         * Runs as a Zabbix Script item (Duktape engine, ES5 only).
+         *
+         * Flow: POST /Login -> GET /V4/MediaAgent -> GET /V4/Storage/Disk -> GET /V4/Servers -> POST /Logout.
+         * Every section is independent: a failing endpoint is reported in "warnings" and its
+         * array is left out, so the related LLD rule keeps its previous state.
+         */
+        var CV = {
+            url: '',
+            proxy: '',
+            token: null,
+            req: null,
+            pageSize: 1000,
+            maxPages: 50,
+            loginTime: 0,
+            warnings: []
+        };
+
+        function str(v) {
+            return (v === undefined || v === null) ? '' : String(v);
+        }
+
+        function num(v) {
+            var n = parseFloat(v);
+            return isNaN(n) ? 0 : n;
+        }
+
+        function truncate(s, n) {
+            s = str(s);
+            return s.length > n ? s.substring(0, n) + '...' : s;
+        }
+
+        function cleanText(s) {
+            return truncate(str(s).replace(/<br\s*\/?>/gi, ' ').replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim(), 400);
+        }
+
+        function slug(s) {
+            var out = str(s).replace(/[^A-Za-z0-9_.\-]+/g, '_').replace(/^_+|_+$/g, '').substring(0, 120);
+            return out === '' ? 'none' : out;
+        }
+
+        function intParam(v, def, name) {
+            var s = str(v).trim(), n;
+
+            if (s === '') {
+                return def;
+            }
+            n = parseInt(s, 10);
+            if (isNaN(n) || n <= 0) {
+                throw 'Invalid integer in parameter "' + name + '": "' + v + '"';
+            }
+            return n;
+        }
+
+        function http(method, path, body, headers) {
+            var req, url = CV.url + path, resp, code, i, data;
+
+            if (CV.req === null) {
+                CV.req = new HttpRequest();
+                if (CV.proxy !== '') {
+                    CV.req.setProxy(CV.proxy);
+                }
+            }
+            req = CV.req;
+            req.clearHeader();
+            req.addHeader('Accept: application/json');
+            req.addHeader('Content-Type: application/json');
+            if (CV.token) {
+                req.addHeader('Authtoken: ' + CV.token);
+            }
+            for (i = 0; headers && i < headers.length; i++) {
+                req.addHeader(headers[i]);
+            }
+
+            data = (body === undefined || body === null) ? '' : JSON.stringify(body);
+            if (method === 'GET') {
+                resp = req.get(url);
+            }
+            else if (method === 'POST') {
+                resp = req.post(url, data);
+            }
+            else {
+                resp = req.customRequest(method, url, data);
+            }
+
+            code = req.getStatus();
+            if (code < 200 || code >= 300) {
+                throw method + ' ' + path + ' returned HTTP ' + code + (resp ? ': ' + truncate(cleanText(resp), 300) : '');
+            }
+            if (resp === null || resp === undefined || str(resp).trim() === '') {
+                return {};
+            }
+            try {
+                return JSON.parse(resp);
+            }
+            catch (e) {
+                throw method + ' ' + path + ': response is not valid JSON: ' + truncate(cleanText(resp), 200);
+            }
+        }
+
+        function checkApiError(r, path) {
+            var code = 0, msg = '';
+
+            if (r && typeof r.errorCode === 'number' && r.errorCode !== 0) {
+                code = r.errorCode;
+                msg = r.errorMessage || r.errorString || '';
+            }
+            else if (r && r.error && typeof r.error.errorCode === 'number' && r.error.errorCode !== 0) {
+                code = r.error.errorCode;
+                msg = r.error.errorMessage || r.error.errorString || '';
+            }
+            if (code !== 0) {
+                throw path + ': API error ' + code + (msg ? ' - ' + cleanText(msg) : '');
+            }
+        }
+
+        function login(user, password, domain) {
+            var body = {username: user, password: btoa(password)}, t0 = Date.now(), r, reason = '';
+
+            if (domain !== '') {
+                body.domain = domain;
+            }
+            r = http('POST', '/Login', body);
+            CV.loginTime = (Date.now() - t0) / 1000;
+            if (!r || !r.token) {
+                if (r && r.errList && r.errList.length) {
+                    reason = r.errList[0].errLogMessage || r.errList[0].errorMessage || JSON.stringify(r.errList[0]);
+                }
+                throw 'Login failed for user "' + user + '"' + (reason ? ': ' + cleanText(reason) : ' (no token in response)');
+            }
+            CV.token = r.token;
+        }
+
+        function logout() {
+            if (!CV.token) {
+                return;
+            }
+            try {
+                http('POST', '/Logout', null);
+            }
+            catch (e) {
+                Zabbix.log(4, '[Commvault] Logout failed: ' + e);
+            }
+            CV.token = null;
+        }
+
+        /* ---------- MediaAgents ---------- */
+
+        // Value map "Commvault MediaAgent status": 0 Online, 1 Offline, 2 Maintenance, 3 Unknown.
+        function maStatusV4(s) {
+            s = str(s).toUpperCase();
+            if (s === 'ONLINE') {
+                return 0;
+            }
+            if (s === 'OFFLINE') {
+                return 1;
+            }
+            if (s === 'MAINTENANCE') {
+                return 2;
+            }
+            return 3;
+        }
+
+        function fetchMediaAgents() {
+            var out = [], r, list, i, m, ma;
+
+            try {
+                r = http('GET', '/V4/MediaAgent');
+                checkApiError(r, '/V4/MediaAgent');
+                list = r.mediaAgents || [];
+                for (i = 0; i < list.length; i++) {
+                    m = list[i];
+                    out.push({
+                        key: 'ma_' + slug(m.id !== undefined ? m.id : m.name),
+                        name: str(m.displayName || m.name),
+                        host: str(m.netHostName),
+                        status: maStatusV4(m.status),
+                        offline_reason: cleanText(m.offlineReason)
+                    });
+                }
+                return out;
+            }
+            catch (e4) {
+                Zabbix.log(4, '[Commvault] /V4/MediaAgent failed, trying /MediaAgent: ' + e4);
+            }
+
+            // Legacy endpoint: status 0 = offline, 1 = ready (online).
+            r = http('GET', '/MediaAgent');
+            checkApiError(r, '/MediaAgent');
+            list = r.mediaAgentList || [];
+            for (i = 0; i < list.length; i++) {
+                m = list[i];
+                ma = m.mediaAgent || {};
+                out.push({
+                    key: 'ma_' + slug(ma.mediaAgentId !== undefined ? ma.mediaAgentId : ma.mediaAgentName),
+                    name: str(ma.displayName || ma.mediaAgentName),
+                    host: '',
+                    status: m.status === 1 ? 0 : (m.status === 0 ? 1 : 3),
+                    offline_reason: cleanText(m.statusDescription || m.description || '')
+                });
+            }
+            return out;
+        }
+
+        /* ---------- Storage (disk storage pools, sizes in MB) ---------- */
+
+        function fetchStorage() {
+            var out = [], r, list, i, s, cap, free, o;
+
+            r = http('GET', '/V4/Storage/Disk');
+            checkApiError(r, '/V4/Storage/Disk');
+            list = r.diskStorage || [];
+            for (i = 0; i < list.length; i++) {
+                s = list[i];
+                cap = num(s.capacity);
+                free = num(s.freeSpace);
+                o = {
+                    key: 'sp_' + slug(s.id !== undefined ? s.id : s.name),
+                    name: str(s.name),
+                    type: str(s.storagePoolType),
+                    status: str(s.status)
+                };
+                if (cap > 0) {
+                    o.total = Math.round(cap * 1048576);
+                    o.free = Math.round(free * 1048576);
+                    o.pused = Math.round((cap - free) / cap * 10000) / 100;
+                }
+                out.push(o);
+            }
+            return out;
+        }
+
+        /* ---------- Servers (client network readiness) ---------- */
+
+        // Value map "Commvault network readiness": 0 Online, 1 Offline, 2 Unknown, 3 Not applicable.
+        function readinessCode(s) {
+            s = str(s).toUpperCase();
+            if (s === 'ONLINE') {
+                return 0;
+            }
+            if (s === 'OFFLINE') {
+                return 1;
+            }
+            if (s === 'NOT_APPLICABLE') {
+                return 3;
+            }
+            return 2;
+        }
+
+        function fetchServers() {
+            var out = [], seen = {}, start = 0, page = 0, total = -1, added, r, list, i, s, id;
+
+            while (page < CV.maxPages) {
+                r = http('GET', '/V4/Servers?showOnlyInfrastructureMachines=0&start=' + start + '&limit=' + CV.pageSize);
+                checkApiError(r, '/V4/Servers');
+                list = r.servers || [];
+                added = 0;
+                for (i = 0; i < list.length; i++) {
+                    s = list[i];
+                    id = str(s.id !== undefined ? s.id : s.name);
+                    if (id === '' || seen[id]) {
+                        continue;
+                    }
+                    seen[id] = true;
+                    added++;
+                    if (s.configured === false) {
+                        continue;
+                    }
+                    out.push({
+                        key: 'srv_' + slug(id),
+                        name: str(s.displayName || s.name),
+                        host: str(s.hostName),
+                        readiness: readinessCode(s.networkReadiness),
+                        readiness_raw: str(s.networkReadiness)
+                    });
+                }
+                if (typeof r.totalServers === 'number') {
+                    total = r.totalServers;
+                }
+                start += list.length;
+                page++;
+                if (list.length === 0 || added === 0) {
+                    break;
+                }
+                if (total >= 0 ? start >= total : list.length < CV.pageSize) {
+                    break;
+                }
+            }
+            if (total > start) {
+                CV.warnings.push('Servers: received ' + start + ' of ' + total + ' records');
+            }
+            return out;
+        }
+
+        /* ---------- main ---------- */
+
+        var result = {
+            api: {status: 0, error: '', login_time: 0},
+            warnings: ''
+        };
+
+        try {
+            var p = JSON.parse(value);
+
+            CV.url = str(p.url).trim().replace(/\/+$/, '');
+            CV.proxy = str(p.proxy).trim();
+            if (!/^https?:\/\/\S+$/i.test(CV.url)) {
+                throw 'Invalid API URL "' + CV.url + '" - set macro CV.API.URL, e.g. https://commserve.example.com/commandcenter/api';
+            }
+            if (str(p.username) === '' || str(p.password) === '') {
+                throw 'API credentials are not set - fill in macros CV.API.USERNAME and CV.API.PASSWORD';
+            }
+            CV.pageSize = intParam(p.page_size, 1000, 'page_size');
+            CV.maxPages = intParam(p.max_pages, 50, 'max_pages');
+
+            login(str(p.username), str(p.password), str(p.domain).trim());
+
+            if (str(p.mediaagents).trim() === '1') {
+                try {
+                    result.mediaagents = fetchMediaAgents();
+                }
+                catch (e1) {
+                    CV.warnings.push('MediaAgents: ' + e1);
+                }
+            }
+            if (str(p.storage).trim() === '1') {
+                try {
+                    result.storage = fetchStorage();
+                }
+                catch (e2) {
+                    CV.warnings.push('Storage: ' + e2);
+                }
+            }
+            if (str(p.servers).trim() === '1') {
+                try {
+                    result.servers = fetchServers();
+                }
+                catch (e3) {
+                    CV.warnings.push('Servers: ' + e3);
+                }
+            }
+            result.api.status = 1;
+        }
+        catch (err) {
+            result.api.status = 0;
+            result.api.error = truncate(str(err), 1000);
+            Zabbix.log(3, '[Commvault] Infrastructure collection failed: ' + err);
+        }
+        finally {
+            logout();
+        }
+
+        result.api.login_time = CV.loginTime;
+        if (result.api.error !== '') {
+            CV.warnings.unshift(result.api.error);
+        }
+        result.warnings = CV.warnings.join('; ');
+        return JSON.stringify(result);
+      description: Reads MediaAgents, disk storage pools and client network readiness.
+      timeout: '{$CV.API.TIMEOUT}'
+      parameters:
+      - name: url
+        value: '{$CV.API.URL}'
+      - name: username
+        value: '{$CV.API.USERNAME}'
+      - name: password
+        value: '{$CV.API.PASSWORD}'
+      - name: domain
+        value: '{$CV.API.DOMAIN}'
+      - name: proxy
+        value: '{$CV.API.PROXY}'
+      - name: page_size
+        value: '{$CV.API.PAGE_SIZE}'
+      - name: max_pages
+        value: '{$CV.API.MAX_PAGES}'
+      - name: mediaagents
+        value: '{$CV.INFRA.MEDIAAGENTS.ENABLED}'
+      - name: storage
+        value: '{$CV.INFRA.STORAGE.ENABLED}'
+      - name: servers
+        value: '{$CV.INFRA.SERVERS.ENABLED}'
+      tags:
+      - tag: component
+        value: raw
+    - uuid: eaa2666058914340a0241abd4bf50064
+      name: 'Commvault: API status'
+      type: DEPENDENT
+      key: cv.api.status
+      delay: '0'
+      history: 7d
+      description: 1 if login and backup job collection succeeded during the last poll.
+      valuemap:
+        name: Commvault API status
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.api.status
+      master_item:
+        key: cv.jobs.get
+      tags:
+      - tag: component
+        value: api
+      triggers:
+      - uuid: f756dcc0b1394fd29dcd334a40ff5c4e
+        expression: last(/Commvault by HTTP/cv.api.status)=0
+        name: 'Commvault: API unavailable or job collection failed'
+        priority: HIGH
+        description: 'Login to the Commvault REST API or backup job collection failed. The error is in the item "Commvault: Job collector error". Entity triggers depend on this trigger.'
+        tags:
+        - tag: scope
+          value: availability
+      - uuid: b1706c389cf8405b97d81295d90da79c
+        expression: nodata(/Commvault by HTTP/cv.api.status,{$CV.NODATA.TIMEOUT})=1
+        name: 'Commvault: No data from the job collector for {$CV.NODATA.TIMEOUT}'
+        priority: AVERAGE
+        description: 'The job collector script returned no data (script error, timeout or Zabbix poller problem). Check the item "Commvault: Get job data" and {$CV.API.TIMEOUT}.'
+        tags:
+        - tag: scope
+          value: availability
+    - uuid: 8ca98ba869a64c9691f9bb45d8a7b606
+      name: 'Commvault: Job collector error'
+      type: DEPENDENT
+      key: cv.api.error
+      delay: '0'
+      value_type: TEXT
+      trends: '0'
+      description: Error of the last job collection (empty if OK).
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.api.error
+      - type: DISCARD_UNCHANGED_HEARTBEAT
+        parameters:
+        - 1h
+      master_item:
+        key: cv.jobs.get
+      tags:
+      - tag: component
+        value: api
+    - uuid: df4d804cc4b44bd295a140f513e931fc
+      name: 'Commvault: Job collector warnings'
+      type: DEPENDENT
+      key: cv.jobs.warnings
+      delay: '0'
+      value_type: TEXT
+      trends: '0'
+      description: Non-fatal problems of the last job collection (e.g. VM inventory or admin jobs unavailable, truncated job list).
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.warnings
+      - type: DISCARD_UNCHANGED_HEARTBEAT
+        parameters:
+        - 1h
+      master_item:
+        key: cv.jobs.get
+      tags:
+      - tag: component
+        value: api
+      triggers:
+      - uuid: 96e23f06c55b46a396580ac9535773e7
+        expression: length(last(/Commvault by HTTP/cv.jobs.warnings))>0
+        name: 'Commvault: Job collector reported warnings'
+        opdata: '{ITEM.LASTVALUE1}'
+        priority: INFO
+        manual_close: 'YES'
+        tags:
+        - tag: scope
+          value: notice
+    - uuid: 79a5750182d24eccaf89770550031420
+      name: 'Commvault: API login time'
+      type: DEPENDENT
+      key: cv.api.login_time
+      delay: '0'
+      value_type: FLOAT
+      units: s
+      description: Duration of POST /Login.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.api.login_time
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: cv.jobs.get
+      tags:
+      - tag: component
+        value: api
+    - uuid: 5c922d64637c42039eb7a13f05cf9424
+      name: 'Commvault: Job collection duration'
+      type: DEPENDENT
+      key: cv.jobs.collect_time
+      delay: '0'
+      value_type: FLOAT
+      units: s
+      description: Total duration of the job collection. Keep it well below {$CV.API.TIMEOUT}.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.api.collect_time
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: cv.jobs.get
+      tags:
+      - tag: component
+        value: api
+    - uuid: 2b7c3d10f18740e498e957e6227e4128
+      name: 'Commvault: VM inventory size'
+      type: DEPENDENT
+      key: cv.vm.inventory
+      delay: '0'
+      description: Number of VMs returned by GET /VM.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.vm_inventory
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: cv.jobs.get
+      tags:
+      - tag: component
+        value: vm
+    - uuid: 9790881303ae4561b44a32e41a973185
+      name: 'Commvault: Infrastructure collector warnings'
+      type: DEPENDENT
+      key: cv.infra.warnings
+      delay: '0'
+      value_type: TEXT
+      trends: '0'
+      description: Errors of the infrastructure collection (login failure or unsupported endpoints).
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.warnings
+      - type: DISCARD_UNCHANGED_HEARTBEAT
+        parameters:
+        - 6h
+      master_item:
+        key: cv.infra.get
+      tags:
+      - tag: component
+        value: api
+      triggers:
+      - uuid: d69fb18b0833423a872121b25a509d9c
+        expression: length(last(/Commvault by HTTP/cv.infra.warnings))>0
+        name: 'Commvault: Infrastructure collector reported warnings'
+        opdata: '{ITEM.LASTVALUE1}'
+        priority: INFO
+        manual_close: 'YES'
+        tags:
+        - tag: scope
+          value: notice
+    - uuid: 4bfba46613ab4eefa657d9993d061150
+      name: 'Commvault: Jobs finished in 24h, total'
+      type: DEPENDENT
+      key: cv.jobs.finished_24h[total]
+      delay: '0'
+      description: Top-level jobs (backup + admin, without VM child jobs) finished in the last 24 hours.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.finished_24h.total
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: cv.jobs.get
+      tags:
+      - tag: component
+        value: jobs
+    - uuid: e015d670d3e14cb58bf07ca5d6f69e43
+      name: 'Commvault: Jobs finished in 24h, completed'
+      type: DEPENDENT
+      key: cv.jobs.finished_24h[completed]
+      delay: '0'
+      description: Top-level jobs (backup + admin, without VM child jobs) finished in the last 24 hours.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.finished_24h.completed
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: cv.jobs.get
+      tags:
+      - tag: component
+        value: jobs
+    - uuid: 7b38f91365cb4b2c906c1a305957e0d4
+      name: 'Commvault: Jobs finished in 24h, completed with warnings'
+      type: DEPENDENT
+      key: cv.jobs.finished_24h[warnings]
+      delay: '0'
+      description: Top-level jobs (backup + admin, without VM child jobs) finished in the last 24 hours.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.finished_24h.warnings
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: cv.jobs.get
+      tags:
+      - tag: component
+        value: jobs
+    - uuid: 1922744cadb547d8971b0edce6d1a41a
+      name: 'Commvault: Jobs finished in 24h, completed with errors'
+      type: DEPENDENT
+      key: cv.jobs.finished_24h[errors]
+      delay: '0'
+      description: Top-level jobs (backup + admin, without VM child jobs) finished in the last 24 hours.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.finished_24h.errors
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: cv.jobs.get
+      tags:
+      - tag: component
+        value: jobs
+    - uuid: b0432c2fe2bc47f5a54c7fc9c86d985f
+      name: 'Commvault: Jobs finished in 24h, failed'
+      type: DEPENDENT
+      key: cv.jobs.finished_24h[failed]
+      delay: '0'
+      description: Top-level jobs (backup + admin, without VM child jobs) finished in the last 24 hours.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.finished_24h.failed
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: cv.jobs.get
+      tags:
+      - tag: component
+        value: jobs
+    - uuid: 9f486300b37349e7b7efa45d8829b13f
+      name: 'Commvault: Jobs finished in 24h, killed'
+      type: DEPENDENT
+      key: cv.jobs.finished_24h[killed]
+      delay: '0'
+      description: Top-level jobs (backup + admin, without VM child jobs) finished in the last 24 hours.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.finished_24h.killed
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: cv.jobs.get
+      tags:
+      - tag: component
+        value: jobs
+    - uuid: ec8f55635c2e40b5b1e274296fcb6b2c
+      name: 'Commvault: Active jobs, running'
+      type: DEPENDENT
+      key: cv.jobs.active[running]
+      delay: '0'
+      description: Currently active top-level jobs.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.active.running
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: cv.jobs.get
+      tags:
+      - tag: component
+        value: jobs
+    - uuid: cd888da64a2e43b1b38069d1ee590e99
+      name: 'Commvault: Active jobs, pending or waiting'
+      type: DEPENDENT
+      key: cv.jobs.active[waiting]
+      delay: '0'
+      description: Currently active top-level jobs.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.active.waiting
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: cv.jobs.get
+      tags:
+      - tag: component
+        value: jobs
+    - uuid: 7f5c38b7b1744db0bd1729a47b433654
+      name: 'Commvault: Monitored entities with last job failed'
+      type: DEPENDENT
+      key: cv.entities.problem[failed]
+      delay: '0'
+      description: Number of discovered entities (VMs, VM groups, subclients, admin jobs) by last job status.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.problems.failed
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: cv.jobs.get
+      tags:
+      - tag: component
+        value: jobs
+    - uuid: 4ef4c39f649a42dd9e8211bbb5882eec
+      name: 'Commvault: Monitored entities with last job completed with errors'
+      type: DEPENDENT
+      key: cv.entities.problem[cwe]
+      delay: '0'
+      description: Number of discovered entities (VMs, VM groups, subclients, admin jobs) by last job status.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.problems.cwe
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: cv.jobs.get
+      tags:
+      - tag: component
+        value: jobs
+    - uuid: fe861a0c42da4b9caa3cb9f5e79a3bc4
+      name: 'Commvault: Monitored VMs'
+      type: DEPENDENT
+      key: cv.entities.count[vm]
+      delay: '0'
+      description: Number of entities returned to discovery in the last poll.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.entities.vm
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: cv.jobs.get
+      tags:
+      - tag: component
+        value: jobs
+    - uuid: 01d6d4bdf4b34657b5927f447f457181
+      name: 'Commvault: Monitored VM groups'
+      type: DEPENDENT
+      key: cv.entities.count[vmgroup]
+      delay: '0'
+      description: Number of entities returned to discovery in the last poll.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.entities.vmgroup
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: cv.jobs.get
+      tags:
+      - tag: component
+        value: jobs
+    - uuid: f867704b331a418cbc37ba706f9ce33d
+      name: 'Commvault: Monitored subclients'
+      type: DEPENDENT
+      key: cv.entities.count[agent]
+      delay: '0'
+      description: Number of entities returned to discovery in the last poll.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.entities.agent
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: cv.jobs.get
+      tags:
+      - tag: component
+        value: jobs
+    - uuid: c883c5b901344c2aac14211a587234db
+      name: 'Commvault: Monitored admin jobs'
+      type: DEPENDENT
+      key: cv.entities.count[admin]
+      delay: '0'
+      description: Number of entities returned to discovery in the last poll.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.summary.entities.admin
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: cv.jobs.get
+      tags:
+      - tag: component
+        value: jobs
+    discovery_rules:
+    - uuid: 4da9526ac1dd480d9f4e375ffeb44459
+      name: VM discovery
+      type: DEPENDENT
+      key: cv.vm.discovery
+      delay: '0'
+      filter:
+        evaltype: AND
+        conditions:
+        - macro: '{#CV.NAME}'
+          value: '{$CV.LLD.FILTER.VM.NAME.MATCHES}'
+          formulaid: A
+        - macro: '{#CV.NAME}'
+          value: '{$CV.LLD.FILTER.VM.NAME.NOT_MATCHES}'
+          operator: NOT_MATCHES_REGEX
+          formulaid: B
+        - macro: '{#CV.VM.GROUP}'
+          value: '{$CV.LLD.FILTER.VM.GROUP.MATCHES}'
+          formulaid: C
+        - macro: '{#CV.VM.GROUP}'
+          value: '{$CV.LLD.FILTER.VM.GROUP.NOT_MATCHES}'
+          operator: NOT_MATCHES_REGEX
+          formulaid: D
+      lifetime_type: DELETE_AFTER
+      lifetime: 14d
+      enabled_lifetime_type: DISABLE_NEVER
+      description: Discovers virtual machines backed up by the Virtual Server Agent. Status comes from per-VM child jobs (VSA Indexing V2). For VMs without child jobs (Indexing V1) only the last backup time from the VM inventory is used. VMs are discovered when they have a child job in {$CV.JOBS.BACKUP.LOOKBACK} or a backup in the VM inventory within {$CV.VM.INVENTORY.MAX_AGE}; lost VMs are kept for 14 days.
+      item_prototypes:
+      - uuid: a2dc480d395a454b9602368863ffc9cf
+        name: 'VM [{#CV.NAME}]: Last job status'
+        type: DEPENDENT
+        key: cv.vm.last_status[{#CV.KEY}]
+        delay: '0'
+        description: Status of the last finished job (0 Completed, 1 Completed w/ warnings, 2 Completed w/ errors, 3 Committed, 4 Failed, 5 Failed to Start, 6 Killed, 7 Other).
+        valuemap:
+          name: Commvault job status
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.vms[?(@.key == '{#CV.KEY}')].last_status.first()
+          error_handler: DISCARD_VALUE
+        - type: DISCARD_UNCHANGED_HEARTBEAT
+          parameters:
+          - 1h
+        master_item:
+          key: cv.jobs.get
+        tags:
+        - tag: component
+          value: backup
+        - tag: component
+          value: vm
+        - tag: vm
+          value: '{#CV.NAME}'
+        - tag: vmgroup
+          value: '{#CV.VM.GROUP}'
+        trigger_prototypes:
+        - uuid: 05668ac3db10415aac889847df2a1941
+          expression: last(/Commvault by HTTP/cv.vm.last_status[{#CV.KEY}])>=4 and last(/Commvault by HTTP/cv.vm.last_status[{#CV.KEY}])<=6
+          name: 'Commvault: VM [{#CV.NAME}]: Last job failed or was killed'
+          opdata: 'Status: {ITEM.LASTVALUE1}'
+          priority: HIGH
+          description: 'The last finished job of this vm ended as Failed, Failed to Start or Killed. Details are in the item "VM [{#CV.NAME}]: Last job details". The problem resolves when the next job finishes with another status.'
+          manual_close: 'YES'
+          dependencies:
+          - name: 'Commvault: API unavailable or job collection failed'
+            expression: last(/Commvault by HTTP/cv.api.status)=0
+          - name: 'Commvault: No data from the job collector for {$CV.NODATA.TIMEOUT}'
+            expression: nodata(/Commvault by HTTP/cv.api.status,{$CV.NODATA.TIMEOUT})=1
+          tags:
+          - tag: scope
+            value: availability
+        - uuid: 1cfdfcdcd407456dbe88033afaa37bdf
+          expression: last(/Commvault by HTTP/cv.vm.last_status[{#CV.KEY}])=2 or last(/Commvault by HTTP/cv.vm.last_status[{#CV.KEY}])=3
+          name: 'Commvault: VM [{#CV.NAME}]: Last job completed with errors'
+          opdata: 'Status: {ITEM.LASTVALUE1}'
+          priority: WARNING
+          description: The last finished job ended as "Completed w/ one or more errors" or "Committed" (partial). The problem resolves when the next job finishes with another status.
+          manual_close: 'YES'
+          dependencies:
+          - name: 'Commvault: API unavailable or job collection failed'
+            expression: last(/Commvault by HTTP/cv.api.status)=0
+          - name: 'Commvault: No data from the job collector for {$CV.NODATA.TIMEOUT}'
+            expression: nodata(/Commvault by HTTP/cv.api.status,{$CV.NODATA.TIMEOUT})=1
+          tags:
+          - tag: scope
+            value: notice
+      - uuid: 384837051465452ab5a63889235db64a
+        name: 'VM [{#CV.NAME}]: Last job end time'
+        type: DEPENDENT
+        key: cv.vm.last_end[{#CV.KEY}]
+        delay: '0'
+        units: unixtime
+        description: End time of the last finished job.
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.vms[?(@.key == '{#CV.KEY}')].last_end.first()
+          error_handler: DISCARD_VALUE
+        - type: DISCARD_UNCHANGED_HEARTBEAT
+          parameters:
+          - 1h
+        master_item:
+          key: cv.jobs.get
+        tags:
+        - tag: component
+          value: backup
+        - tag: component
+          value: vm
+        - tag: vm
+          value: '{#CV.NAME}'
+        - tag: vmgroup
+          value: '{#CV.VM.GROUP}'
+      - uuid: 2190ce086cc44fbcb2be1c5b231a2f4c
+        name: 'VM [{#CV.NAME}]: Last successful job end time'
+        type: DEPENDENT
+        key: cv.vm.last_success[{#CV.KEY}]
+        delay: '0'
+        units: unixtime
+        description: End time of the last successful job. The value is kept when no successful job is present in the lookback window, so the RPO trigger keeps working for rarely scheduled jobs.
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.vms[?(@.key == '{#CV.KEY}')].last_success.first()
+          error_handler: DISCARD_VALUE
+        - type: DISCARD_UNCHANGED_HEARTBEAT
+          parameters:
+          - 1h
+        master_item:
+          key: cv.jobs.get
+        tags:
+        - tag: component
+          value: backup
+        - tag: component
+          value: vm
+        - tag: vm
+          value: '{#CV.NAME}'
+        - tag: vmgroup
+          value: '{#CV.VM.GROUP}'
+        trigger_prototypes:
+        - uuid: 9e217265110e4507aea9b1510e417954
+          expression: now()-last(/Commvault by HTTP/cv.vm.last_success[{#CV.KEY}])>{$CV.RPO.VM:"{#CV.CONTEXT}"}
+          name: 'Commvault: VM [{#CV.NAME}]: No successful job within RPO'
+          opdata: 'Last success: {ITEM.LASTVALUE1}'
+          priority: HIGH
+          description: 'RPO for this entity: {$CV.RPO.VM:"{#CV.CONTEXT}"}. No successful job (Completed, Completed w/ warnings and - if {$CV.RPO.CWE_AS_SUCCESS}=1 - Completed w/ errors) has finished within the RPO window. Covers missed schedules, disabled activity and repeated failures. Tune per entity with a user macro context on the host, e.g. CV.RPO.AGENT with context "<name> [log]". Evaluated once at least one successful job has been seen.'
+          manual_close: 'YES'
+          dependencies:
+          - name: 'Commvault: API unavailable or job collection failed'
+            expression: last(/Commvault by HTTP/cv.api.status)=0
+          - name: 'Commvault: No data from the job collector for {$CV.NODATA.TIMEOUT}'
+            expression: nodata(/Commvault by HTTP/cv.api.status,{$CV.NODATA.TIMEOUT})=1
+          tags:
+          - tag: scope
+            value: availability
+      - uuid: 473047e9140f46d0b076d090a31e25e4
+        name: 'VM [{#CV.NAME}]: Last job details'
+        type: DEPENDENT
+        key: cv.vm.last_info[{#CV.KEY}]
+        delay: '0'
+        value_type: TEXT
+        trends: '0'
+        description: Job ID, operation, backup level, status and failure/pending reason of the last finished job.
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.vms[?(@.key == '{#CV.KEY}')].last_info.first()
+          error_handler: DISCARD_VALUE
+        - type: DISCARD_UNCHANGED_HEARTBEAT
+          parameters:
+          - 6h
+        master_item:
+          key: cv.jobs.get
+        tags:
+        - tag: component
+          value: backup
+        - tag: component
+          value: vm
+        - tag: vm
+          value: '{#CV.NAME}'
+        - tag: vmgroup
+          value: '{#CV.VM.GROUP}'
+      master_item:
+        key: cv.jobs.get
+      lld_macro_paths:
+      - lld_macro: '{#CV.KEY}'
+        path: $.key
+      - lld_macro: '{#CV.NAME}'
+        path: $.name
+      - lld_macro: '{#CV.CONTEXT}'
+        path: $.context
+      - lld_macro: '{#CV.VM.CLIENT}'
+        path: $.client
+      - lld_macro: '{#CV.VM.GROUP}'
+        path: $.group
+      - lld_macro: '{#CV.VM.HYPERVISOR}'
+        path: $.hypervisor
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.vms
+        error_handler: DISCARD_VALUE
+    - uuid: ea900fb42102468a96a8ce6d9790cb78
+      name: VM group discovery
+      type: DEPENDENT
+      key: cv.vmgroup.discovery
+      delay: '0'
+      filter:
+        evaltype: AND
+        conditions:
+        - macro: '{#CV.NAME}'
+          value: '{$CV.LLD.FILTER.VMGROUP.NAME.MATCHES}'
+          formulaid: A
+        - macro: '{#CV.NAME}'
+          value: '{$CV.LLD.FILTER.VMGROUP.NAME.NOT_MATCHES}'
+          operator: NOT_MATCHES_REGEX
+          formulaid: B
+      lifetime_type: DELETE_AFTER
+      lifetime: 14d
+      enabled_lifetime_type: DISABLE_NEVER
+      description: Discovers VM groups (hypervisor subclients) from parent VM backup jobs seen in {$CV.JOBS.BACKUP.LOOKBACK}, split by backup level class (data / synthfull). Lost entities are kept for 14 days.
+      item_prototypes:
+      - uuid: 2a5948957a0d4d0a8b467e9a73a616eb
+        name: 'VM group [{#CV.NAME}]: Last job status'
+        type: DEPENDENT
+        key: cv.vmgroup.last_status[{#CV.KEY}]
+        delay: '0'
+        description: Status of the last finished job (0 Completed, 1 Completed w/ warnings, 2 Completed w/ errors, 3 Committed, 4 Failed, 5 Failed to Start, 6 Killed, 7 Other).
+        valuemap:
+          name: Commvault job status
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.vmgroups[?(@.key == '{#CV.KEY}')].last_status.first()
+          error_handler: DISCARD_VALUE
+        - type: DISCARD_UNCHANGED_HEARTBEAT
+          parameters:
+          - 1h
+        master_item:
+          key: cv.jobs.get
+        tags:
+        - tag: component
+          value: backup
+        - tag: component
+          value: vmgroup
+        - tag: hypervisor
+          value: '{#CV.HYPERVISOR}'
+        - tag: vmgroup
+          value: '{#CV.VMGROUP}'
+        - tag: class
+          value: '{#CV.CLASS}'
+        trigger_prototypes:
+        - uuid: 436e6d29cd4b4633915966fb768ee7da
+          expression: last(/Commvault by HTTP/cv.vmgroup.last_status[{#CV.KEY}])>=4 and last(/Commvault by HTTP/cv.vmgroup.last_status[{#CV.KEY}])<=6
+          name: 'Commvault: VM group [{#CV.NAME}]: Last job failed or was killed'
+          opdata: 'Status: {ITEM.LASTVALUE1}'
+          priority: HIGH
+          description: 'The last finished job of this vm group ended as Failed, Failed to Start or Killed. Details are in the item "VM group [{#CV.NAME}]: Last job details". The problem resolves when the next job finishes with another status.'
+          manual_close: 'YES'
+          dependencies:
+          - name: 'Commvault: API unavailable or job collection failed'
+            expression: last(/Commvault by HTTP/cv.api.status)=0
+          - name: 'Commvault: No data from the job collector for {$CV.NODATA.TIMEOUT}'
+            expression: nodata(/Commvault by HTTP/cv.api.status,{$CV.NODATA.TIMEOUT})=1
+          tags:
+          - tag: scope
+            value: availability
+        - uuid: f57e3b976ce748219cfc30159e936899
+          expression: last(/Commvault by HTTP/cv.vmgroup.last_status[{#CV.KEY}])=2 or last(/Commvault by HTTP/cv.vmgroup.last_status[{#CV.KEY}])=3
+          name: 'Commvault: VM group [{#CV.NAME}]: Last job completed with errors'
+          opdata: 'Status: {ITEM.LASTVALUE1}'
+          priority: WARNING
+          description: The last finished job ended as "Completed w/ one or more errors" or "Committed" (partial). The problem resolves when the next job finishes with another status.
+          manual_close: 'YES'
+          dependencies:
+          - name: 'Commvault: API unavailable or job collection failed'
+            expression: last(/Commvault by HTTP/cv.api.status)=0
+          - name: 'Commvault: No data from the job collector for {$CV.NODATA.TIMEOUT}'
+            expression: nodata(/Commvault by HTTP/cv.api.status,{$CV.NODATA.TIMEOUT})=1
+          tags:
+          - tag: scope
+            value: notice
+      - uuid: eda7d51c33d9430783b9248a19e5e725
+        name: 'VM group [{#CV.NAME}]: Last job end time'
+        type: DEPENDENT
+        key: cv.vmgroup.last_end[{#CV.KEY}]
+        delay: '0'
+        units: unixtime
+        description: End time of the last finished job.
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.vmgroups[?(@.key == '{#CV.KEY}')].last_end.first()
+          error_handler: DISCARD_VALUE
+        - type: DISCARD_UNCHANGED_HEARTBEAT
+          parameters:
+          - 1h
+        master_item:
+          key: cv.jobs.get
+        tags:
+        - tag: component
+          value: backup
+        - tag: component
+          value: vmgroup
+        - tag: hypervisor
+          value: '{#CV.HYPERVISOR}'
+        - tag: vmgroup
+          value: '{#CV.VMGROUP}'
+        - tag: class
+          value: '{#CV.CLASS}'
+      - uuid: 78fb789462b04d529157cc837682756d
+        name: 'VM group [{#CV.NAME}]: Last successful job end time'
+        type: DEPENDENT
+        key: cv.vmgroup.last_success[{#CV.KEY}]
+        delay: '0'
+        units: unixtime
+        description: End time of the last successful job. The value is kept when no successful job is present in the lookback window, so the RPO trigger keeps working for rarely scheduled jobs.
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.vmgroups[?(@.key == '{#CV.KEY}')].last_success.first()
+          error_handler: DISCARD_VALUE
+        - type: DISCARD_UNCHANGED_HEARTBEAT
+          parameters:
+          - 1h
+        master_item:
+          key: cv.jobs.get
+        tags:
+        - tag: component
+          value: backup
+        - tag: component
+          value: vmgroup
+        - tag: hypervisor
+          value: '{#CV.HYPERVISOR}'
+        - tag: vmgroup
+          value: '{#CV.VMGROUP}'
+        - tag: class
+          value: '{#CV.CLASS}'
+        trigger_prototypes:
+        - uuid: 7c643ec7de2a46618b8f1e21259258ff
+          expression: now()-last(/Commvault by HTTP/cv.vmgroup.last_success[{#CV.KEY}])>{$CV.RPO.VMGROUP:"{#CV.CONTEXT}"}
+          name: 'Commvault: VM group [{#CV.NAME}]: No successful job within RPO'
+          opdata: 'Last success: {ITEM.LASTVALUE1}'
+          priority: HIGH
+          description: 'RPO for this entity: {$CV.RPO.VMGROUP:"{#CV.CONTEXT}"}. No successful job (Completed, Completed w/ warnings and - if {$CV.RPO.CWE_AS_SUCCESS}=1 - Completed w/ errors) has finished within the RPO window. Covers missed schedules, disabled activity and repeated failures. Tune per entity with a user macro context on the host, e.g. CV.RPO.AGENT with context "<name> [log]". Evaluated once at least one successful job has been seen.'
+          manual_close: 'YES'
+          dependencies:
+          - name: 'Commvault: API unavailable or job collection failed'
+            expression: last(/Commvault by HTTP/cv.api.status)=0
+          - name: 'Commvault: No data from the job collector for {$CV.NODATA.TIMEOUT}'
+            expression: nodata(/Commvault by HTTP/cv.api.status,{$CV.NODATA.TIMEOUT})=1
+          tags:
+          - tag: scope
+            value: availability
+      - uuid: da4944b651de4a6493b11f0f8e9dfbbe
+        name: 'VM group [{#CV.NAME}]: Last job details'
+        type: DEPENDENT
+        key: cv.vmgroup.last_info[{#CV.KEY}]
+        delay: '0'
+        value_type: TEXT
+        trends: '0'
+        description: Job ID, operation, backup level, status and failure/pending reason of the last finished job.
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.vmgroups[?(@.key == '{#CV.KEY}')].last_info.first()
+          error_handler: DISCARD_VALUE
+        - type: DISCARD_UNCHANGED_HEARTBEAT
+          parameters:
+          - 6h
+        master_item:
+          key: cv.jobs.get
+        tags:
+        - tag: component
+          value: backup
+        - tag: component
+          value: vmgroup
+        - tag: hypervisor
+          value: '{#CV.HYPERVISOR}'
+        - tag: vmgroup
+          value: '{#CV.VMGROUP}'
+        - tag: class
+          value: '{#CV.CLASS}'
+      - uuid: e3c300f8fd164a4a9d03e5586933592c
+        name: 'VM group [{#CV.NAME}]: Running job duration'
+        type: DEPENDENT
+        key: cv.vmgroup.active_runtime[{#CV.KEY}]
+        delay: '0'
+        units: s
+        description: Duration of the longest currently running job (0 = none).
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.vmgroups[?(@.key == '{#CV.KEY}')].active_runtime.first()
+          error_handler: DISCARD_VALUE
+        master_item:
+          key: cv.jobs.get
+        tags:
+        - tag: component
+          value: backup
+        - tag: component
+          value: vmgroup
+        - tag: hypervisor
+          value: '{#CV.HYPERVISOR}'
+        - tag: vmgroup
+          value: '{#CV.VMGROUP}'
+        - tag: class
+          value: '{#CV.CLASS}'
+        trigger_prototypes:
+        - uuid: 852cd503d9774bd2bf6dd07d84eb4728
+          expression: last(/Commvault by HTTP/cv.vmgroup.active_runtime[{#CV.KEY}])>{$CV.JOB.RUNNING.MAX:"{#CV.CONTEXT}"}
+          name: 'Commvault: VM group [{#CV.NAME}]: Job running too long'
+          opdata: 'Runtime: {ITEM.LASTVALUE1}'
+          priority: AVERAGE
+          description: A job of this entity has been in the Running state longer than {$CV.JOB.RUNNING.MAX}. See "Active job details".
+          dependencies:
+          - name: 'Commvault: API unavailable or job collection failed'
+            expression: last(/Commvault by HTTP/cv.api.status)=0
+          - name: 'Commvault: No data from the job collector for {$CV.NODATA.TIMEOUT}'
+            expression: nodata(/Commvault by HTTP/cv.api.status,{$CV.NODATA.TIMEOUT})=1
+          tags:
+          - tag: scope
+            value: performance
+      - uuid: d06a964adbae4950a32c15e6c53e70de
+        name: 'VM group [{#CV.NAME}]: Job pending or waiting'
+        type: DEPENDENT
+        key: cv.vmgroup.active_waiting[{#CV.KEY}]
+        delay: '0'
+        description: 1 if a job is currently Pending, Waiting, Queued, Suspended or Interrupted.
+        valuemap:
+          name: Commvault yes/no
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.vmgroups[?(@.key == '{#CV.KEY}')].active_waiting.first()
+          error_handler: DISCARD_VALUE
+        master_item:
+          key: cv.jobs.get
+        tags:
+        - tag: component
+          value: backup
+        - tag: component
+          value: vmgroup
+        - tag: hypervisor
+          value: '{#CV.HYPERVISOR}'
+        - tag: vmgroup
+          value: '{#CV.VMGROUP}'
+        - tag: class
+          value: '{#CV.CLASS}'
+        trigger_prototypes:
+        - uuid: 21a9791b3a1b430db8dc15928d11fdf6
+          expression: min(/Commvault by HTTP/cv.vmgroup.active_waiting[{#CV.KEY}],{$CV.JOB.WAITING.MAX})=1
+          name: 'Commvault: VM group [{#CV.NAME}]: Job pending or waiting too long'
+          priority: AVERAGE
+          description: A job of this entity has been Pending/Waiting/Queued/Suspended for the whole {$CV.JOB.WAITING.MAX} period. The pending reason is in "Active job details".
+          dependencies:
+          - name: 'Commvault: API unavailable or job collection failed'
+            expression: last(/Commvault by HTTP/cv.api.status)=0
+          - name: 'Commvault: No data from the job collector for {$CV.NODATA.TIMEOUT}'
+            expression: nodata(/Commvault by HTTP/cv.api.status,{$CV.NODATA.TIMEOUT})=1
+          tags:
+          - tag: scope
+            value: performance
+      - uuid: 41b5f1a902b74a049dc4e0d68ba8a112
+        name: 'VM group [{#CV.NAME}]: Active job details'
+        type: DEPENDENT
+        key: cv.vmgroup.active_info[{#CV.KEY}]
+        delay: '0'
+        value_type: TEXT
+        trends: '0'
+        description: Running job (or the first waiting job) with progress and pending reason.
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.vmgroups[?(@.key == '{#CV.KEY}')].active_info.first()
+          error_handler: DISCARD_VALUE
+        - type: DISCARD_UNCHANGED_HEARTBEAT
+          parameters:
+          - 6h
+        master_item:
+          key: cv.jobs.get
+        tags:
+        - tag: component
+          value: backup
+        - tag: component
+          value: vmgroup
+        - tag: hypervisor
+          value: '{#CV.HYPERVISOR}'
+        - tag: vmgroup
+          value: '{#CV.VMGROUP}'
+        - tag: class
+          value: '{#CV.CLASS}'
+      master_item:
+        key: cv.jobs.get
+      lld_macro_paths:
+      - lld_macro: '{#CV.KEY}'
+        path: $.key
+      - lld_macro: '{#CV.NAME}'
+        path: $.name
+      - lld_macro: '{#CV.CONTEXT}'
+        path: $.context
+      - lld_macro: '{#CV.HYPERVISOR}'
+        path: $.hypervisor
+      - lld_macro: '{#CV.VMGROUP}'
+        path: $.group
+      - lld_macro: '{#CV.CLASS}'
+        path: $.cls
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.vmgroups
+        error_handler: DISCARD_VALUE
+    - uuid: 098350065c5543e5af35ff5999719d2e
+      name: Agent subclient discovery
+      type: DEPENDENT
+      key: cv.agent.discovery
+      delay: '0'
+      filter:
+        evaltype: AND
+        conditions:
+        - macro: '{#CV.CLIENT}'
+          value: '{$CV.LLD.FILTER.AGENT.CLIENT.MATCHES}'
+          formulaid: A
+        - macro: '{#CV.CLIENT}'
+          value: '{$CV.LLD.FILTER.AGENT.CLIENT.NOT_MATCHES}'
+          operator: NOT_MATCHES_REGEX
+          formulaid: B
+        - macro: '{#CV.APP}'
+          value: '{$CV.LLD.FILTER.AGENT.APP.MATCHES}'
+          formulaid: C
+        - macro: '{#CV.APP}'
+          value: '{$CV.LLD.FILTER.AGENT.APP.NOT_MATCHES}'
+          operator: NOT_MATCHES_REGEX
+          formulaid: D
+      lifetime_type: DELETE_AFTER
+      lifetime: 14d
+      enabled_lifetime_type: DISABLE_NEVER
+      description: 'Discovers agent subclients (file systems, databases, ...) from backup jobs seen in {$CV.JOBS.BACKUP.LOOKBACK}, split by backup level class: data (full/incremental/differential), log (transaction/archive log) and synthfull. Lost entities are kept for 14 days.'
+      item_prototypes:
+      - uuid: af188e37d2234ec7959702c2073b8888
+        name: 'Subclient [{#CV.NAME}]: Last job status'
+        type: DEPENDENT
+        key: cv.agent.last_status[{#CV.KEY}]
+        delay: '0'
+        description: Status of the last finished job (0 Completed, 1 Completed w/ warnings, 2 Completed w/ errors, 3 Committed, 4 Failed, 5 Failed to Start, 6 Killed, 7 Other).
+        valuemap:
+          name: Commvault job status
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.agents[?(@.key == '{#CV.KEY}')].last_status.first()
+          error_handler: DISCARD_VALUE
+        - type: DISCARD_UNCHANGED_HEARTBEAT
+          parameters:
+          - 1h
+        master_item:
+          key: cv.jobs.get
+        tags:
+        - tag: component
+          value: backup
+        - tag: component
+          value: agent
+        - tag: client
+          value: '{#CV.CLIENT}'
+        - tag: agent
+          value: '{#CV.APP}'
+        - tag: class
+          value: '{#CV.CLASS}'
+        trigger_prototypes:
+        - uuid: 4d40086b38004106a4763f4ae5ed5b89
+          expression: last(/Commvault by HTTP/cv.agent.last_status[{#CV.KEY}])>=4 and last(/Commvault by HTTP/cv.agent.last_status[{#CV.KEY}])<=6
+          name: 'Commvault: Subclient [{#CV.NAME}]: Last job failed or was killed'
+          opdata: 'Status: {ITEM.LASTVALUE1}'
+          priority: HIGH
+          description: 'The last finished job of this subclient ended as Failed, Failed to Start or Killed. Details are in the item "Subclient [{#CV.NAME}]: Last job details". The problem resolves when the next job finishes with another status.'
+          manual_close: 'YES'
+          dependencies:
+          - name: 'Commvault: API unavailable or job collection failed'
+            expression: last(/Commvault by HTTP/cv.api.status)=0
+          - name: 'Commvault: No data from the job collector for {$CV.NODATA.TIMEOUT}'
+            expression: nodata(/Commvault by HTTP/cv.api.status,{$CV.NODATA.TIMEOUT})=1
+          tags:
+          - tag: scope
+            value: availability
+        - uuid: 28c0a7f4dd954f249ebc79914a78bb9e
+          expression: last(/Commvault by HTTP/cv.agent.last_status[{#CV.KEY}])=2 or last(/Commvault by HTTP/cv.agent.last_status[{#CV.KEY}])=3
+          name: 'Commvault: Subclient [{#CV.NAME}]: Last job completed with errors'
+          opdata: 'Status: {ITEM.LASTVALUE1}'
+          priority: WARNING
+          description: The last finished job ended as "Completed w/ one or more errors" or "Committed" (partial). The problem resolves when the next job finishes with another status.
+          manual_close: 'YES'
+          dependencies:
+          - name: 'Commvault: API unavailable or job collection failed'
+            expression: last(/Commvault by HTTP/cv.api.status)=0
+          - name: 'Commvault: No data from the job collector for {$CV.NODATA.TIMEOUT}'
+            expression: nodata(/Commvault by HTTP/cv.api.status,{$CV.NODATA.TIMEOUT})=1
+          tags:
+          - tag: scope
+            value: notice
+      - uuid: 4bbc514020ac4e8bacca295f8986375e
+        name: 'Subclient [{#CV.NAME}]: Last job end time'
+        type: DEPENDENT
+        key: cv.agent.last_end[{#CV.KEY}]
+        delay: '0'
+        units: unixtime
+        description: End time of the last finished job.
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.agents[?(@.key == '{#CV.KEY}')].last_end.first()
+          error_handler: DISCARD_VALUE
+        - type: DISCARD_UNCHANGED_HEARTBEAT
+          parameters:
+          - 1h
+        master_item:
+          key: cv.jobs.get
+        tags:
+        - tag: component
+          value: backup
+        - tag: component
+          value: agent
+        - tag: client
+          value: '{#CV.CLIENT}'
+        - tag: agent
+          value: '{#CV.APP}'
+        - tag: class
+          value: '{#CV.CLASS}'
+      - uuid: 297e512b5b994f99b3e27faa224c803e
+        name: 'Subclient [{#CV.NAME}]: Last successful job end time'
+        type: DEPENDENT
+        key: cv.agent.last_success[{#CV.KEY}]
+        delay: '0'
+        units: unixtime
+        description: End time of the last successful job. The value is kept when no successful job is present in the lookback window, so the RPO trigger keeps working for rarely scheduled jobs.
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.agents[?(@.key == '{#CV.KEY}')].last_success.first()
+          error_handler: DISCARD_VALUE
+        - type: DISCARD_UNCHANGED_HEARTBEAT
+          parameters:
+          - 1h
+        master_item:
+          key: cv.jobs.get
+        tags:
+        - tag: component
+          value: backup
+        - tag: component
+          value: agent
+        - tag: client
+          value: '{#CV.CLIENT}'
+        - tag: agent
+          value: '{#CV.APP}'
+        - tag: class
+          value: '{#CV.CLASS}'
+        trigger_prototypes:
+        - uuid: 7fd67bc2007b4bbd8d1b4a058071abef
+          expression: now()-last(/Commvault by HTTP/cv.agent.last_success[{#CV.KEY}])>{$CV.RPO.AGENT:"{#CV.CONTEXT}"}
+          name: 'Commvault: Subclient [{#CV.NAME}]: No successful job within RPO'
+          opdata: 'Last success: {ITEM.LASTVALUE1}'
+          priority: HIGH
+          description: 'RPO for this entity: {$CV.RPO.AGENT:"{#CV.CONTEXT}"}. No successful job (Completed, Completed w/ warnings and - if {$CV.RPO.CWE_AS_SUCCESS}=1 - Completed w/ errors) has finished within the RPO window. Covers missed schedules, disabled activity and repeated failures. Tune per entity with a user macro context on the host, e.g. CV.RPO.AGENT with context "<name> [log]". Evaluated once at least one successful job has been seen.'
+          manual_close: 'YES'
+          dependencies:
+          - name: 'Commvault: API unavailable or job collection failed'
+            expression: last(/Commvault by HTTP/cv.api.status)=0
+          - name: 'Commvault: No data from the job collector for {$CV.NODATA.TIMEOUT}'
+            expression: nodata(/Commvault by HTTP/cv.api.status,{$CV.NODATA.TIMEOUT})=1
+          tags:
+          - tag: scope
+            value: availability
+      - uuid: 813c7a850c0048daa406610850ad6e7b
+        name: 'Subclient [{#CV.NAME}]: Last job details'
+        type: DEPENDENT
+        key: cv.agent.last_info[{#CV.KEY}]
+        delay: '0'
+        value_type: TEXT
+        trends: '0'
+        description: Job ID, operation, backup level, status and failure/pending reason of the last finished job.
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.agents[?(@.key == '{#CV.KEY}')].last_info.first()
+          error_handler: DISCARD_VALUE
+        - type: DISCARD_UNCHANGED_HEARTBEAT
+          parameters:
+          - 6h
+        master_item:
+          key: cv.jobs.get
+        tags:
+        - tag: component
+          value: backup
+        - tag: component
+          value: agent
+        - tag: client
+          value: '{#CV.CLIENT}'
+        - tag: agent
+          value: '{#CV.APP}'
+        - tag: class
+          value: '{#CV.CLASS}'
+      - uuid: a0832ef59c2c48c4b79885f902e45b79
+        name: 'Subclient [{#CV.NAME}]: Running job duration'
+        type: DEPENDENT
+        key: cv.agent.active_runtime[{#CV.KEY}]
+        delay: '0'
+        units: s
+        description: Duration of the longest currently running job (0 = none).
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.agents[?(@.key == '{#CV.KEY}')].active_runtime.first()
+          error_handler: DISCARD_VALUE
+        master_item:
+          key: cv.jobs.get
+        tags:
+        - tag: component
+          value: backup
+        - tag: component
+          value: agent
+        - tag: client
+          value: '{#CV.CLIENT}'
+        - tag: agent
+          value: '{#CV.APP}'
+        - tag: class
+          value: '{#CV.CLASS}'
+        trigger_prototypes:
+        - uuid: 7ec28c733b1e4b54b1b97e56ee41f74f
+          expression: last(/Commvault by HTTP/cv.agent.active_runtime[{#CV.KEY}])>{$CV.JOB.RUNNING.MAX:"{#CV.CONTEXT}"}
+          name: 'Commvault: Subclient [{#CV.NAME}]: Job running too long'
+          opdata: 'Runtime: {ITEM.LASTVALUE1}'
+          priority: AVERAGE
+          description: A job of this entity has been in the Running state longer than {$CV.JOB.RUNNING.MAX}. See "Active job details".
+          dependencies:
+          - name: 'Commvault: API unavailable or job collection failed'
+            expression: last(/Commvault by HTTP/cv.api.status)=0
+          - name: 'Commvault: No data from the job collector for {$CV.NODATA.TIMEOUT}'
+            expression: nodata(/Commvault by HTTP/cv.api.status,{$CV.NODATA.TIMEOUT})=1
+          tags:
+          - tag: scope
+            value: performance
+      - uuid: 97de9056c31042868bef78f6ce7f1ece
+        name: 'Subclient [{#CV.NAME}]: Job pending or waiting'
+        type: DEPENDENT
+        key: cv.agent.active_waiting[{#CV.KEY}]
+        delay: '0'
+        description: 1 if a job is currently Pending, Waiting, Queued, Suspended or Interrupted.
+        valuemap:
+          name: Commvault yes/no
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.agents[?(@.key == '{#CV.KEY}')].active_waiting.first()
+          error_handler: DISCARD_VALUE
+        master_item:
+          key: cv.jobs.get
+        tags:
+        - tag: component
+          value: backup
+        - tag: component
+          value: agent
+        - tag: client
+          value: '{#CV.CLIENT}'
+        - tag: agent
+          value: '{#CV.APP}'
+        - tag: class
+          value: '{#CV.CLASS}'
+        trigger_prototypes:
+        - uuid: 7d4fe4ca56aa425e998ab0163d872c80
+          expression: min(/Commvault by HTTP/cv.agent.active_waiting[{#CV.KEY}],{$CV.JOB.WAITING.MAX})=1
+          name: 'Commvault: Subclient [{#CV.NAME}]: Job pending or waiting too long'
+          priority: AVERAGE
+          description: A job of this entity has been Pending/Waiting/Queued/Suspended for the whole {$CV.JOB.WAITING.MAX} period. The pending reason is in "Active job details".
+          dependencies:
+          - name: 'Commvault: API unavailable or job collection failed'
+            expression: last(/Commvault by HTTP/cv.api.status)=0
+          - name: 'Commvault: No data from the job collector for {$CV.NODATA.TIMEOUT}'
+            expression: nodata(/Commvault by HTTP/cv.api.status,{$CV.NODATA.TIMEOUT})=1
+          tags:
+          - tag: scope
+            value: performance
+      - uuid: 73ba175710d6465ab60710642e96454b
+        name: 'Subclient [{#CV.NAME}]: Active job details'
+        type: DEPENDENT
+        key: cv.agent.active_info[{#CV.KEY}]
+        delay: '0'
+        value_type: TEXT
+        trends: '0'
+        description: Running job (or the first waiting job) with progress and pending reason.
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.agents[?(@.key == '{#CV.KEY}')].active_info.first()
+          error_handler: DISCARD_VALUE
+        - type: DISCARD_UNCHANGED_HEARTBEAT
+          parameters:
+          - 6h
+        master_item:
+          key: cv.jobs.get
+        tags:
+        - tag: component
+          value: backup
+        - tag: component
+          value: agent
+        - tag: client
+          value: '{#CV.CLIENT}'
+        - tag: agent
+          value: '{#CV.APP}'
+        - tag: class
+          value: '{#CV.CLASS}'
+      master_item:
+        key: cv.jobs.get
+      lld_macro_paths:
+      - lld_macro: '{#CV.KEY}'
+        path: $.key
+      - lld_macro: '{#CV.NAME}'
+        path: $.name
+      - lld_macro: '{#CV.CONTEXT}'
+        path: $.context
+      - lld_macro: '{#CV.CLIENT}'
+        path: $.client
+      - lld_macro: '{#CV.APP}'
+        path: $.app
+      - lld_macro: '{#CV.CLASS}'
+        path: $.cls
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.agents
+        error_handler: DISCARD_VALUE
+    - uuid: 8b1b1ac683014831998af85dcff5320e
+      name: Admin job discovery
+      type: DEPENDENT
+      key: cv.admin.discovery
+      delay: '0'
+      filter:
+        evaltype: AND
+        conditions:
+        - macro: '{#CV.OPERATION}'
+          value: '{$CV.LLD.FILTER.ADMIN.OPERATION.MATCHES}'
+          formulaid: A
+        - macro: '{#CV.OPERATION}'
+          value: '{$CV.LLD.FILTER.ADMIN.OPERATION.NOT_MATCHES}'
+          operator: NOT_MATCHES_REGEX
+          formulaid: B
+      lifetime_type: DELETE_AFTER
+      lifetime: 14d
+      enabled_lifetime_type: DISABLE_NEVER
+      description: Discovers scheduled admin operations (Auxiliary Copy, DR Backup, Data Aging, Data/DDB Verification, Space Reclamation, ...) per storage policy from jobs seen in {$CV.JOBS.ADMIN.LOOKBACK}. Lost entities are kept for 14 days.
+      item_prototypes:
+      - uuid: 28cfd15232e5405fa2c8a8342c0af807
+        name: 'Admin job [{#CV.NAME}]: Last job status'
+        type: DEPENDENT
+        key: cv.admin.last_status[{#CV.KEY}]
+        delay: '0'
+        description: Status of the last finished job (0 Completed, 1 Completed w/ warnings, 2 Completed w/ errors, 3 Committed, 4 Failed, 5 Failed to Start, 6 Killed, 7 Other).
+        valuemap:
+          name: Commvault job status
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.admin[?(@.key == '{#CV.KEY}')].last_status.first()
+          error_handler: DISCARD_VALUE
+        - type: DISCARD_UNCHANGED_HEARTBEAT
+          parameters:
+          - 1h
+        master_item:
+          key: cv.jobs.get
+        tags:
+        - tag: component
+          value: admin-job
+        - tag: operation
+          value: '{#CV.OPERATION}'
+        - tag: policy
+          value: '{#CV.POLICY}'
+        trigger_prototypes:
+        - uuid: 014210dc2bba4e72b579495a6ce00892
+          expression: last(/Commvault by HTTP/cv.admin.last_status[{#CV.KEY}])>=4 and last(/Commvault by HTTP/cv.admin.last_status[{#CV.KEY}])<=6
+          name: 'Commvault: Admin job [{#CV.NAME}]: Last job failed or was killed'
+          opdata: 'Status: {ITEM.LASTVALUE1}'
+          priority: HIGH
+          description: 'The last finished job of this admin job ended as Failed, Failed to Start or Killed. Details are in the item "Admin job [{#CV.NAME}]: Last job details". The problem resolves when the next job finishes with another status.'
+          manual_close: 'YES'
+          dependencies:
+          - name: 'Commvault: API unavailable or job collection failed'
+            expression: last(/Commvault by HTTP/cv.api.status)=0
+          - name: 'Commvault: No data from the job collector for {$CV.NODATA.TIMEOUT}'
+            expression: nodata(/Commvault by HTTP/cv.api.status,{$CV.NODATA.TIMEOUT})=1
+          tags:
+          - tag: scope
+            value: availability
+        - uuid: bbed570b2c5b4c35a067a5541b474285
+          expression: last(/Commvault by HTTP/cv.admin.last_status[{#CV.KEY}])=2 or last(/Commvault by HTTP/cv.admin.last_status[{#CV.KEY}])=3
+          name: 'Commvault: Admin job [{#CV.NAME}]: Last job completed with errors'
+          opdata: 'Status: {ITEM.LASTVALUE1}'
+          priority: WARNING
+          description: The last finished job ended as "Completed w/ one or more errors" or "Committed" (partial). The problem resolves when the next job finishes with another status.
+          manual_close: 'YES'
+          dependencies:
+          - name: 'Commvault: API unavailable or job collection failed'
+            expression: last(/Commvault by HTTP/cv.api.status)=0
+          - name: 'Commvault: No data from the job collector for {$CV.NODATA.TIMEOUT}'
+            expression: nodata(/Commvault by HTTP/cv.api.status,{$CV.NODATA.TIMEOUT})=1
+          tags:
+          - tag: scope
+            value: notice
+      - uuid: 915ed620599b4616850b159e05306f95
+        name: 'Admin job [{#CV.NAME}]: Last job end time'
+        type: DEPENDENT
+        key: cv.admin.last_end[{#CV.KEY}]
+        delay: '0'
+        units: unixtime
+        description: End time of the last finished job.
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.admin[?(@.key == '{#CV.KEY}')].last_end.first()
+          error_handler: DISCARD_VALUE
+        - type: DISCARD_UNCHANGED_HEARTBEAT
+          parameters:
+          - 1h
+        master_item:
+          key: cv.jobs.get
+        tags:
+        - tag: component
+          value: admin-job
+        - tag: operation
+          value: '{#CV.OPERATION}'
+        - tag: policy
+          value: '{#CV.POLICY}'
+      - uuid: 226e80fbec8142be8fdbf95cc17f2055
+        name: 'Admin job [{#CV.NAME}]: Last successful job end time'
+        type: DEPENDENT
+        key: cv.admin.last_success[{#CV.KEY}]
+        delay: '0'
+        units: unixtime
+        description: End time of the last successful job. The value is kept when no successful job is present in the lookback window, so the RPO trigger keeps working for rarely scheduled jobs.
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.admin[?(@.key == '{#CV.KEY}')].last_success.first()
+          error_handler: DISCARD_VALUE
+        - type: DISCARD_UNCHANGED_HEARTBEAT
+          parameters:
+          - 1h
+        master_item:
+          key: cv.jobs.get
+        tags:
+        - tag: component
+          value: admin-job
+        - tag: operation
+          value: '{#CV.OPERATION}'
+        - tag: policy
+          value: '{#CV.POLICY}'
+        trigger_prototypes:
+        - uuid: 28a1ddab50ba40af92e7ab102df55b29
+          expression: now()-last(/Commvault by HTTP/cv.admin.last_success[{#CV.KEY}])>{$CV.RPO.ADMIN:"{#CV.CONTEXT}"}
+          name: 'Commvault: Admin job [{#CV.NAME}]: No successful job within RPO'
+          opdata: 'Last success: {ITEM.LASTVALUE1}'
+          priority: HIGH
+          description: 'RPO for this entity: {$CV.RPO.ADMIN:"{#CV.CONTEXT}"}. No successful job (Completed, Completed w/ warnings and - if {$CV.RPO.CWE_AS_SUCCESS}=1 - Completed w/ errors) has finished within the RPO window. Covers missed schedules, disabled activity and repeated failures. Tune per entity with a user macro context on the host, e.g. CV.RPO.AGENT with context "<name> [log]". Evaluated once at least one successful job has been seen.'
+          manual_close: 'YES'
+          dependencies:
+          - name: 'Commvault: API unavailable or job collection failed'
+            expression: last(/Commvault by HTTP/cv.api.status)=0
+          - name: 'Commvault: No data from the job collector for {$CV.NODATA.TIMEOUT}'
+            expression: nodata(/Commvault by HTTP/cv.api.status,{$CV.NODATA.TIMEOUT})=1
+          tags:
+          - tag: scope
+            value: availability
+      - uuid: b84a662f08dd4b6bb7dae83b2f69d848
+        name: 'Admin job [{#CV.NAME}]: Last job details'
+        type: DEPENDENT
+        key: cv.admin.last_info[{#CV.KEY}]
+        delay: '0'
+        value_type: TEXT
+        trends: '0'
+        description: Job ID, operation, backup level, status and failure/pending reason of the last finished job.
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.admin[?(@.key == '{#CV.KEY}')].last_info.first()
+          error_handler: DISCARD_VALUE
+        - type: DISCARD_UNCHANGED_HEARTBEAT
+          parameters:
+          - 6h
+        master_item:
+          key: cv.jobs.get
+        tags:
+        - tag: component
+          value: admin-job
+        - tag: operation
+          value: '{#CV.OPERATION}'
+        - tag: policy
+          value: '{#CV.POLICY}'
+      - uuid: 2f3326e53f5b4a329fe6ac0b6bb7f481
+        name: 'Admin job [{#CV.NAME}]: Running job duration'
+        type: DEPENDENT
+        key: cv.admin.active_runtime[{#CV.KEY}]
+        delay: '0'
+        units: s
+        description: Duration of the longest currently running job (0 = none).
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.admin[?(@.key == '{#CV.KEY}')].active_runtime.first()
+          error_handler: DISCARD_VALUE
+        master_item:
+          key: cv.jobs.get
+        tags:
+        - tag: component
+          value: admin-job
+        - tag: operation
+          value: '{#CV.OPERATION}'
+        - tag: policy
+          value: '{#CV.POLICY}'
+        trigger_prototypes:
+        - uuid: 6809bf264aff4372b9093140837a4386
+          expression: last(/Commvault by HTTP/cv.admin.active_runtime[{#CV.KEY}])>{$CV.JOB.RUNNING.MAX:"{#CV.CONTEXT}"}
+          name: 'Commvault: Admin job [{#CV.NAME}]: Job running too long'
+          opdata: 'Runtime: {ITEM.LASTVALUE1}'
+          priority: AVERAGE
+          description: A job of this entity has been in the Running state longer than {$CV.JOB.RUNNING.MAX}. See "Active job details".
+          dependencies:
+          - name: 'Commvault: API unavailable or job collection failed'
+            expression: last(/Commvault by HTTP/cv.api.status)=0
+          - name: 'Commvault: No data from the job collector for {$CV.NODATA.TIMEOUT}'
+            expression: nodata(/Commvault by HTTP/cv.api.status,{$CV.NODATA.TIMEOUT})=1
+          tags:
+          - tag: scope
+            value: performance
+      - uuid: c7fe436a75714aa1a166402a293ac060
+        name: 'Admin job [{#CV.NAME}]: Job pending or waiting'
+        type: DEPENDENT
+        key: cv.admin.active_waiting[{#CV.KEY}]
+        delay: '0'
+        description: 1 if a job is currently Pending, Waiting, Queued, Suspended or Interrupted.
+        valuemap:
+          name: Commvault yes/no
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.admin[?(@.key == '{#CV.KEY}')].active_waiting.first()
+          error_handler: DISCARD_VALUE
+        master_item:
+          key: cv.jobs.get
+        tags:
+        - tag: component
+          value: admin-job
+        - tag: operation
+          value: '{#CV.OPERATION}'
+        - tag: policy
+          value: '{#CV.POLICY}'
+        trigger_prototypes:
+        - uuid: 19e30c8a0f0e4d68aff8d116554b9f88
+          expression: min(/Commvault by HTTP/cv.admin.active_waiting[{#CV.KEY}],{$CV.JOB.WAITING.MAX})=1
+          name: 'Commvault: Admin job [{#CV.NAME}]: Job pending or waiting too long'
+          priority: AVERAGE
+          description: A job of this entity has been Pending/Waiting/Queued/Suspended for the whole {$CV.JOB.WAITING.MAX} period. The pending reason is in "Active job details".
+          dependencies:
+          - name: 'Commvault: API unavailable or job collection failed'
+            expression: last(/Commvault by HTTP/cv.api.status)=0
+          - name: 'Commvault: No data from the job collector for {$CV.NODATA.TIMEOUT}'
+            expression: nodata(/Commvault by HTTP/cv.api.status,{$CV.NODATA.TIMEOUT})=1
+          tags:
+          - tag: scope
+            value: performance
+      - uuid: 3b71f3afd70c4e5399ab87df464a77a7
+        name: 'Admin job [{#CV.NAME}]: Active job details'
+        type: DEPENDENT
+        key: cv.admin.active_info[{#CV.KEY}]
+        delay: '0'
+        value_type: TEXT
+        trends: '0'
+        description: Running job (or the first waiting job) with progress and pending reason.
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.admin[?(@.key == '{#CV.KEY}')].active_info.first()
+          error_handler: DISCARD_VALUE
+        - type: DISCARD_UNCHANGED_HEARTBEAT
+          parameters:
+          - 6h
+        master_item:
+          key: cv.jobs.get
+        tags:
+        - tag: component
+          value: admin-job
+        - tag: operation
+          value: '{#CV.OPERATION}'
+        - tag: policy
+          value: '{#CV.POLICY}'
+      master_item:
+        key: cv.jobs.get
+      lld_macro_paths:
+      - lld_macro: '{#CV.KEY}'
+        path: $.key
+      - lld_macro: '{#CV.NAME}'
+        path: $.name
+      - lld_macro: '{#CV.CONTEXT}'
+        path: $.context
+      - lld_macro: '{#CV.OPERATION}'
+        path: $.operation
+      - lld_macro: '{#CV.POLICY}'
+        path: $.policy
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.admin
+        error_handler: DISCARD_VALUE
+    - uuid: d6f0a1c19b2c4f3496ba068057228b44
+      name: MediaAgent discovery
+      type: DEPENDENT
+      key: cv.ma.discovery
+      delay: '0'
+      filter:
+        evaltype: AND
+        conditions:
+        - macro: '{#CV.NAME}'
+          value: '{$CV.LLD.FILTER.MA.NAME.MATCHES}'
+          formulaid: A
+        - macro: '{#CV.NAME}'
+          value: '{$CV.LLD.FILTER.MA.NAME.NOT_MATCHES}'
+          operator: NOT_MATCHES_REGEX
+          formulaid: B
+      lifetime_type: DELETE_AFTER
+      lifetime: 7d
+      enabled_lifetime_type: DISABLE_IMMEDIATELY
+      description: Discovers MediaAgents (GET /V4/MediaAgent, legacy /MediaAgent as fallback).
+      item_prototypes:
+      - uuid: cca3b118540b42b8aa52866eb2274fb6
+        name: 'MediaAgent [{#CV.NAME}]: Status'
+        type: DEPENDENT
+        key: cv.ma.status[{#CV.KEY}]
+        delay: '0'
+        description: 'MediaAgent status: 0 Online, 1 Offline, 2 Maintenance, 3 Unknown.'
+        valuemap:
+          name: Commvault MediaAgent status
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.mediaagents[?(@.key == '{#CV.KEY}')].status.first()
+          error_handler: DISCARD_VALUE
+        master_item:
+          key: cv.infra.get
+        tags:
+        - tag: component
+          value: mediaagent
+        - tag: mediaagent
+          value: '{#CV.NAME}'
+        trigger_prototypes:
+        - uuid: 028aa10c50a74c30bd224a876dae7f90
+          expression: last(/Commvault by HTTP/cv.ma.status[{#CV.KEY}])=1
+          name: 'Commvault: MediaAgent [{#CV.NAME}] is offline'
+          priority: HIGH
+          description: The MediaAgent is offline; jobs using it will wait or fail. The reason is in the item "Offline reason".
+          tags:
+          - tag: scope
+            value: availability
+        - uuid: 4276c376fcce44549549d6df2157f9d7
+          expression: last(/Commvault by HTTP/cv.ma.status[{#CV.KEY}])=2
+          name: 'Commvault: MediaAgent [{#CV.NAME}] is in maintenance mode'
+          priority: INFO
+          tags:
+          - tag: scope
+            value: notice
+      - uuid: e56aafc3dae34985b180770c135c70d0
+        name: 'MediaAgent [{#CV.NAME}]: Offline reason'
+        type: DEPENDENT
+        key: cv.ma.offline_reason[{#CV.KEY}]
+        delay: '0'
+        value_type: TEXT
+        trends: '0'
+        description: Offline reason reported by Commvault (empty when online).
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.mediaagents[?(@.key == '{#CV.KEY}')].offline_reason.first()
+          error_handler: DISCARD_VALUE
+        - type: DISCARD_UNCHANGED_HEARTBEAT
+          parameters:
+          - 6h
+        master_item:
+          key: cv.infra.get
+        tags:
+        - tag: component
+          value: mediaagent
+        - tag: mediaagent
+          value: '{#CV.NAME}'
+      master_item:
+        key: cv.infra.get
+      lld_macro_paths:
+      - lld_macro: '{#CV.KEY}'
+        path: $.key
+      - lld_macro: '{#CV.NAME}'
+        path: $.name
+      - lld_macro: '{#CV.HOST}'
+        path: $.host
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.mediaagents
+        error_handler: DISCARD_VALUE
+    - uuid: c09ff25304264720943ad72aa75c6a65
+      name: Client discovery
+      type: DEPENDENT
+      key: cv.server.discovery
+      delay: '0'
+      filter:
+        evaltype: AND
+        conditions:
+        - macro: '{#CV.NAME}'
+          value: '{$CV.LLD.FILTER.CLIENT.NAME.MATCHES}'
+          formulaid: A
+        - macro: '{#CV.NAME}'
+          value: '{$CV.LLD.FILTER.CLIENT.NAME.NOT_MATCHES}'
+          operator: NOT_MATCHES_REGEX
+          formulaid: B
+      lifetime_type: DELETE_AFTER
+      lifetime: 7d
+      enabled_lifetime_type: DISABLE_IMMEDIATELY
+      description: Discovers configured Commvault clients (servers) and their network readiness (GET /V4/Servers?showOnlyInfrastructureMachines=0).
+      item_prototypes:
+      - uuid: 68bc82e548444d70a400d14851850ccf
+        name: 'Client [{#CV.NAME}]: Network readiness'
+        type: DEPENDENT
+        key: cv.server.readiness[{#CV.KEY}]
+        delay: '0'
+        description: 'Client connectivity to the CommServe as reported by Commvault: 0 Online, 1 Offline, 2 Unknown, 3 Not applicable.'
+        valuemap:
+          name: Commvault network readiness
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.servers[?(@.key == '{#CV.KEY}')].readiness.first()
+          error_handler: DISCARD_VALUE
+        master_item:
+          key: cv.infra.get
+        tags:
+        - tag: component
+          value: client
+        - tag: client
+          value: '{#CV.NAME}'
+        trigger_prototypes:
+        - uuid: 4cf6065365b9404298f5ad5e5ae06ad2
+          expression: last(/Commvault by HTTP/cv.server.readiness[{#CV.KEY}])=1
+          name: 'Commvault: Client [{#CV.NAME}] is offline'
+          priority: AVERAGE
+          description: Commvault reports the client as offline (network readiness). Backups of this client will fail until it is reachable.
+          tags:
+          - tag: scope
+            value: availability
+      master_item:
+        key: cv.infra.get
+      lld_macro_paths:
+      - lld_macro: '{#CV.KEY}'
+        path: $.key
+      - lld_macro: '{#CV.NAME}'
+        path: $.name
+      - lld_macro: '{#CV.HOST}'
+        path: $.host
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.servers
+        error_handler: DISCARD_VALUE
+    - uuid: 1ecf59756207470ca043ec2886bda503
+      name: Disk storage pool discovery
+      type: DEPENDENT
+      key: cv.storage.discovery
+      delay: '0'
+      filter:
+        evaltype: AND
+        conditions:
+        - macro: '{#CV.NAME}'
+          value: '{$CV.LLD.FILTER.STORAGE.NAME.MATCHES}'
+          formulaid: A
+        - macro: '{#CV.NAME}'
+          value: '{$CV.LLD.FILTER.STORAGE.NAME.NOT_MATCHES}'
+          operator: NOT_MATCHES_REGEX
+          formulaid: B
+      lifetime_type: DELETE_AFTER
+      lifetime: 7d
+      enabled_lifetime_type: DISABLE_IMMEDIATELY
+      description: Discovers disk storage pools (GET /V4/Storage/Disk, capacity reported in MB).
+      item_prototypes:
+      - uuid: 235f481e05a54e74ae3ab91a25b50bb3
+        name: 'Storage [{#CV.NAME}]: Status'
+        type: DEPENDENT
+        key: cv.storage.status[{#CV.KEY}]
+        delay: '0'
+        value_type: CHAR
+        trends: '0'
+        description: Storage pool status as reported by Commvault.
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.storage[?(@.key == '{#CV.KEY}')].status.first()
+          error_handler: DISCARD_VALUE
+        - type: DISCARD_UNCHANGED_HEARTBEAT
+          parameters:
+          - 6h
+        master_item:
+          key: cv.infra.get
+        tags:
+        - tag: component
+          value: storage
+        - tag: storage
+          value: '{#CV.NAME}'
+        trigger_prototypes:
+        - uuid: 1e82837f85e442568bd6dca33426bde0
+          expression: find(/Commvault by HTTP/cv.storage.status[{#CV.KEY}],,"iregexp","offline")=1
+          name: 'Commvault: Storage [{#CV.NAME}] is offline'
+          opdata: 'Status: {ITEM.LASTVALUE1}'
+          priority: AVERAGE
+          tags:
+          - tag: scope
+            value: availability
+      - uuid: a4318ebc15b44d10beb3a0b5fcbbd6e3
+        name: 'Storage [{#CV.NAME}]: Total space'
+        type: DEPENDENT
+        key: cv.storage.total[{#CV.KEY}]
+        delay: '0'
+        units: B
+        description: Total capacity of the storage pool.
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.storage[?(@.key == '{#CV.KEY}')].total.first()
+          error_handler: DISCARD_VALUE
+        master_item:
+          key: cv.infra.get
+        tags:
+        - tag: component
+          value: storage
+        - tag: storage
+          value: '{#CV.NAME}'
+      - uuid: c757038a3a3f490591726746b055f1f0
+        name: 'Storage [{#CV.NAME}]: Free space'
+        type: DEPENDENT
+        key: cv.storage.free[{#CV.KEY}]
+        delay: '0'
+        units: B
+        description: Free space in the storage pool.
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.storage[?(@.key == '{#CV.KEY}')].free.first()
+          error_handler: DISCARD_VALUE
+        master_item:
+          key: cv.infra.get
+        tags:
+        - tag: component
+          value: storage
+        - tag: storage
+          value: '{#CV.NAME}'
+      - uuid: fd5dbc0aecab492ba74d6e4042058e5d
+        name: 'Storage [{#CV.NAME}]: Space utilization'
+        type: DEPENDENT
+        key: cv.storage.pused[{#CV.KEY}]
+        delay: '0'
+        value_type: FLOAT
+        units: '%'
+        description: Used space in percent.
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.storage[?(@.key == '{#CV.KEY}')].pused.first()
+          error_handler: DISCARD_VALUE
+        master_item:
+          key: cv.infra.get
+        tags:
+        - tag: component
+          value: storage
+        - tag: storage
+          value: '{#CV.NAME}'
+        trigger_prototypes:
+        - uuid: 7abd4580c6ea4c22ac810e3f9ee78f88
+          expression: last(/Commvault by HTTP/cv.storage.pused[{#CV.KEY}])>{$CV.STORAGE.PUSED.MAX.HIGH:"{#CV.NAME}"}
+          name: 'Commvault: Storage [{#CV.NAME}]: Space utilization is critically high'
+          opdata: 'Used: {ITEM.LASTVALUE1}'
+          priority: HIGH
+          description: Storage pool utilization is above {$CV.STORAGE.PUSED.MAX.HIGH}%.
+          tags:
+          - tag: scope
+            value: capacity
+        - uuid: 60200da6295245bab4db5f652589ccc3
+          expression: last(/Commvault by HTTP/cv.storage.pused[{#CV.KEY}])>{$CV.STORAGE.PUSED.MAX.WARN:"{#CV.NAME}"}
+          name: 'Commvault: Storage [{#CV.NAME}]: Space utilization is high'
+          opdata: 'Used: {ITEM.LASTVALUE1}'
+          priority: WARNING
+          description: Storage pool utilization is above {$CV.STORAGE.PUSED.MAX.WARN}%.
+          dependencies:
+          - name: 'Commvault: Storage [{#CV.NAME}]: Space utilization is critically high'
+            expression: last(/Commvault by HTTP/cv.storage.pused[{#CV.KEY}])>{$CV.STORAGE.PUSED.MAX.HIGH:"{#CV.NAME}"}
+          tags:
+          - tag: scope
+            value: capacity
+      graph_prototypes:
+      - uuid: 9eb6272bad7e494390e50f81f02c2e15
+        name: 'Commvault: Storage [{#CV.NAME}]: Space utilization'
+        ymin_type_1: FIXED
+        ymax_type_1: FIXED
+        graph_items:
+        - color: 199C0D
+          item:
+            host: Commvault by HTTP
+            key: cv.storage.pused[{#CV.KEY}]
+      master_item:
+        key: cv.infra.get
+      lld_macro_paths:
+      - lld_macro: '{#CV.KEY}'
+        path: $.key
+      - lld_macro: '{#CV.NAME}'
+        path: $.name
+      - lld_macro: '{#CV.TYPE}'
+        path: $.type
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.storage
+        error_handler: DISCARD_VALUE
+    tags:
+    - tag: class
+      value: software
+    - tag: target
+      value: commvault
+    macros:
+    - macro: '{$CV.API.URL}'
+      value: https://commserve.example.com/commandcenter/api
+      description: 'Commvault REST API base URL (Command Center: /commandcenter/api, Web Console: /webconsole/api).'
+    - macro: '{$CV.API.USERNAME}'
+      value: ''
+      description: 'Commvault user for the API (read-only role). AD users: e-mail address or DOMAIN\user.'
+    - macro: '{$CV.API.PASSWORD}'
+      type: SECRET_TEXT
+      description: Password of the API user (sent Base64-encoded to POST /Login as the API requires).
+    - macro: '{$CV.API.DOMAIN}'
+      value: ''
+      description: Optional "domain" field of POST /Login for domain users. Leave empty for local users.
+    - macro: '{$CV.API.PROXY}'
+      value: ''
+      description: Optional HTTP proxy for the API, e.g. http://proxy:3128.
+    - macro: '{$CV.API.TIMEOUT}'
+      value: 120s
+      description: Timeout of the collector scripts (max 600s).
+    - macro: '{$CV.API.PAGE_SIZE}'
+      value: '1000'
+      description: Records per API page.
+    - macro: '{$CV.API.MAX_PAGES}'
+      value: '50'
+      description: Safety limit of pages per request.
+    - macro: '{$CV.JOBS.INTERVAL}'
+      value: 15m
+      description: Polling interval of the job collector.
+    - macro: '{$CV.INFRA.INTERVAL}'
+      value: 1h
+      description: Polling interval of the infrastructure collector.
+    - macro: '{$CV.NODATA.TIMEOUT}'
+      value: 1h
+      description: Raise a problem when the job collector returns no data for this period.
+    - macro: '{$CV.JOBS.BACKUP.LOOKBACK}'
+      value: 48h
+      description: Lookback window for finished backup jobs (status, last success, discovery).
+    - macro: '{$CV.JOBS.ADMIN.LOOKBACK}'
+      value: 14d
+      description: Lookback window for finished admin jobs.
+    - macro: '{$CV.JOBS.BACKUP.FILTER}'
+      value: 4,14,59
+      description: 'GET /Job jobFilter for backups: 4 Backup, 14 Synthetic Full, 59 Snap Backup.'
+    - macro: '{$CV.JOBS.ADMIN.FILTER}'
+      value: 10,11,13,104,82,100,115
+      description: 'GET /Job jobFilter for admin jobs: 10 Data Aging, 11 DR Backup, 13/104 Aux Copy, 82 Data Verification, 100 DDB operations, 115 Space Reclamation. Empty = admin jobs disabled.'
+    - macro: '{$CV.VM.INVENTORY.ENABLED}'
+      value: '1'
+      description: 'Read the VM inventory (GET /VM): maps child jobs to VMs, fallback for VSA Indexing V1.'
+    - macro: '{$CV.VM.INVENTORY.MAX_AGE}'
+      value: 14d
+      description: VMs from the inventory are discovered when their last backup is newer than this.
+    - macro: '{$CV.RPO.CWE_AS_SUCCESS}'
+      value: '1'
+      description: 1 = "Completed w/ one or more errors" counts as a successful job for RPO, 0 = it does not.
+    - macro: '{$CV.RPO.VM}'
+      value: 26h
+      description: Maximum age of the last successful VM backup.
+    - macro: '{$CV.RPO.VMGROUP}'
+      value: 26h
+      description: Maximum age of the last successful VM group job. Context = "<hypervisor> / <group> [class]".
+    - macro: '{$CV.RPO.VMGROUP:regex:"synthfull]$"}'
+      value: 8d
+      description: RPO for weekly synthetic full jobs of VM groups.
+    - macro: '{$CV.RPO.AGENT}'
+      value: 26h
+      description: Maximum age of the last successful subclient job. Context = "<client> / <agent> / ... / <subclient> [data|log|synthfull]".
+    - macro: '{$CV.RPO.AGENT:regex:"synthfull]$"}'
+      value: 8d
+      description: RPO for weekly synthetic full jobs of subclients.
+    - macro: '{$CV.RPO.ADMIN}'
+      value: 26h
+      description: Maximum age of the last successful admin job. Context = "<operation> / <storage policy>".
+    - macro: '{$CV.RPO.ADMIN:regex:"(?i)verification|reclamation|ddb"}'
+      value: 8d
+      description: RPO for weekly verification / reclamation jobs.
+    - macro: '{$CV.JOB.RUNNING.MAX}'
+      value: 8h
+      description: Maximum runtime of a job. Context = entity name.
+    - macro: '{$CV.JOB.RUNNING.MAX:regex:"(?i)aux|verification|reclamation"}'
+      value: 24h
+      description: Maximum runtime for long-running admin jobs.
+    - macro: '{$CV.JOB.WAITING.MAX}'
+      value: 2h
+      description: Maximum time a job may stay Pending/Waiting/Queued/Suspended.
+    - macro: '{$CV.STORAGE.PUSED.MAX.WARN}'
+      value: '85'
+      description: Storage pool utilization warning threshold, %.
+    - macro: '{$CV.STORAGE.PUSED.MAX.HIGH}'
+      value: '95'
+      description: Storage pool utilization high threshold, %.
+    - macro: '{$CV.INFRA.MEDIAAGENTS.ENABLED}'
+      value: '1'
+      description: Collect MediaAgent status (1/0).
+    - macro: '{$CV.INFRA.STORAGE.ENABLED}'
+      value: '1'
+      description: Collect disk storage pools (1/0).
+    - macro: '{$CV.INFRA.SERVERS.ENABLED}'
+      value: '1'
+      description: Collect client network readiness (1/0).
+    - macro: '{$CV.LLD.FILTER.VM.NAME.MATCHES}'
+      value: .*
+      description: Discover only entities whose vm.name matches this regex.
+    - macro: '{$CV.LLD.FILTER.VM.NAME.NOT_MATCHES}'
+      value: CHANGE_IF_NEEDED
+      description: Skip entities whose vm.name matches this regex.
+    - macro: '{$CV.LLD.FILTER.VM.GROUP.MATCHES}'
+      value: .*
+      description: Discover only entities whose vm.group matches this regex.
+    - macro: '{$CV.LLD.FILTER.VM.GROUP.NOT_MATCHES}'
+      value: CHANGE_IF_NEEDED
+      description: Skip entities whose vm.group matches this regex.
+    - macro: '{$CV.LLD.FILTER.VMGROUP.NAME.MATCHES}'
+      value: .*
+      description: Discover only entities whose vmgroup.name matches this regex.
+    - macro: '{$CV.LLD.FILTER.VMGROUP.NAME.NOT_MATCHES}'
+      value: CHANGE_IF_NEEDED
+      description: Skip entities whose vmgroup.name matches this regex.
+    - macro: '{$CV.LLD.FILTER.AGENT.CLIENT.MATCHES}'
+      value: .*
+      description: Discover only entities whose agent.client matches this regex.
+    - macro: '{$CV.LLD.FILTER.AGENT.CLIENT.NOT_MATCHES}'
+      value: CHANGE_IF_NEEDED
+      description: Skip entities whose agent.client matches this regex.
+    - macro: '{$CV.LLD.FILTER.AGENT.APP.MATCHES}'
+      value: .*
+      description: Discover only entities whose agent.app matches this regex.
+    - macro: '{$CV.LLD.FILTER.AGENT.APP.NOT_MATCHES}'
+      value: CHANGE_IF_NEEDED
+      description: Skip entities whose agent.app matches this regex.
+    - macro: '{$CV.LLD.FILTER.ADMIN.OPERATION.MATCHES}'
+      value: .*
+      description: Discover only entities whose admin.operation matches this regex.
+    - macro: '{$CV.LLD.FILTER.ADMIN.OPERATION.NOT_MATCHES}'
+      value: CHANGE_IF_NEEDED
+      description: Skip entities whose admin.operation matches this regex.
+    - macro: '{$CV.LLD.FILTER.MA.NAME.MATCHES}'
+      value: .*
+      description: Discover only entities whose ma.name matches this regex.
+    - macro: '{$CV.LLD.FILTER.MA.NAME.NOT_MATCHES}'
+      value: CHANGE_IF_NEEDED
+      description: Skip entities whose ma.name matches this regex.
+    - macro: '{$CV.LLD.FILTER.CLIENT.NAME.MATCHES}'
+      value: .*
+      description: Discover only entities whose client.name matches this regex.
+    - macro: '{$CV.LLD.FILTER.CLIENT.NAME.NOT_MATCHES}'
+      value: CHANGE_IF_NEEDED
+      description: Skip entities whose client.name matches this regex.
+    - macro: '{$CV.LLD.FILTER.STORAGE.NAME.MATCHES}'
+      value: .*
+      description: Discover only entities whose storage.name matches this regex.
+    - macro: '{$CV.LLD.FILTER.STORAGE.NAME.NOT_MATCHES}'
+      value: CHANGE_IF_NEEDED
+      description: Skip entities whose storage.name matches this regex.
+    dashboards:
+    - uuid: a3e14d8723e641278be4a05ecb2f638d
+      name: Commvault overview
+      pages:
+      - widgets:
+        - type: graph
+          name: Jobs finished in the last 24h
+          width: '36'
+          height: '5'
+          fields:
+          - type: GRAPH
+            name: graphid.0
+            value:
+              host: Commvault by HTTP
+              name: 'Commvault: Jobs finished in the last 24h'
+          - type: STRING
+            name: reference
+            value: CVJFN
+        - type: graph
+          name: Active jobs
+          x: '36'
+          width: '36'
+          height: '5'
+          fields:
+          - type: GRAPH
+            name: graphid.0
+            value:
+              host: Commvault by HTTP
+              name: 'Commvault: Active jobs'
+          - type: STRING
+            name: reference
+            value: CVJAC
+        - type: graph
+          name: Entities with problems
+          y: '5'
+          width: '36'
+          height: '5'
+          fields:
+          - type: GRAPH
+            name: graphid.0
+            value:
+              host: Commvault by HTTP
+              name: 'Commvault: Entities with problems'
+          - type: STRING
+            name: reference
+            value: CVEPR
+        - type: graph
+          name: Collector performance
+          x: '36'
+          y: '5'
+          width: '36'
+          height: '5'
+          fields:
+          - type: GRAPH
+            name: graphid.0
+            value:
+              host: Commvault by HTTP
+              name: 'Commvault: Collector performance'
+          - type: STRING
+            name: reference
+            value: CVCPF
+        - type: graphprototype
+          name: Storage pool utilization
+          y: '10'
+          width: '72'
+          height: '5'
+          fields:
+          - type: INTEGER
+            name: columns
+            value: '3'
+          - type: GRAPH_PROTOTYPE
+            name: graphid.0
+            value:
+              host: Commvault by HTTP
+              name: 'Commvault: Storage [{#CV.NAME}]: Space utilization'
+          - type: STRING
+            name: reference
+            value: CVSTG
+    valuemaps:
+    - uuid: 4c01fa2c0ad34018ae877c7ddbf353f4
+      name: Commvault API status
+      mappings:
+      - value: '0'
+        newvalue: Unavailable
+      - value: '1'
+        newvalue: OK
+    - uuid: 0e316d21c205479aa01837c9e995e3df
+      name: Commvault job status
+      mappings:
+      - value: '0'
+        newvalue: Completed
+      - value: '1'
+        newvalue: Completed w/ warnings
+      - value: '2'
+        newvalue: Completed w/ errors
+      - value: '3'
+        newvalue: Committed
+      - value: '4'
+        newvalue: Failed
+      - value: '5'
+        newvalue: Failed to Start
+      - value: '6'
+        newvalue: Killed
+      - value: '7'
+        newvalue: Other
+    - uuid: 4bb31f07ccc44c1ea32a8e9219df5f86
+      name: Commvault MediaAgent status
+      mappings:
+      - value: '0'
+        newvalue: Online
+      - value: '1'
+        newvalue: Offline
+      - value: '2'
+        newvalue: Maintenance
+      - value: '3'
+        newvalue: Unknown
+    - uuid: 2d21946c690a4deea093100b815097c0
+      name: Commvault network readiness
+      mappings:
+      - value: '0'
+        newvalue: Online
+      - value: '1'
+        newvalue: Offline
+      - value: '2'
+        newvalue: Unknown
+      - value: '3'
+        newvalue: Not applicable
+    - uuid: db2f14722ebd4569a3d53c677567b411
+      name: Commvault yes/no
+      mappings:
+      - value: '0'
+        newvalue: 'No'
+      - value: '1'
+        newvalue: 'Yes'
+  graphs:
+  - uuid: 98d80bdfee1d4884962276f122741afe
+    name: 'Commvault: Jobs finished in the last 24h'
+    graph_items:
+    - color: 199C0D
+      item:
+        host: Commvault by HTTP
+        key: cv.jobs.finished_24h[completed]
+    - sortorder: '1'
+      color: FFC107
+      item:
+        host: Commvault by HTTP
+        key: cv.jobs.finished_24h[warnings]
+    - sortorder: '2'
+      color: FF8000
+      item:
+        host: Commvault by HTTP
+        key: cv.jobs.finished_24h[errors]
+    - sortorder: '3'
+      color: E53935
+      item:
+        host: Commvault by HTTP
+        key: cv.jobs.finished_24h[failed]
+    - sortorder: '4'
+      color: 9C27B0
+      item:
+        host: Commvault by HTTP
+        key: cv.jobs.finished_24h[killed]
+  - uuid: ce7feb843e5e4edc93d208d0e954f326
+    name: 'Commvault: Active jobs'
+    graph_items:
+    - color: 1E88E5
+      item:
+        host: Commvault by HTTP
+        key: cv.jobs.active[running]
+    - sortorder: '1'
+      color: FF8000
+      item:
+        host: Commvault by HTTP
+        key: cv.jobs.active[waiting]
+  - uuid: 232a5faa9da640c2924c16cf63a90001
+    name: 'Commvault: Entities with problems'
+    graph_items:
+    - color: E53935
+      item:
+        host: Commvault by HTTP
+        key: cv.entities.problem[failed]
+    - sortorder: '1'
+      color: FFC107
+      item:
+        host: Commvault by HTTP
+        key: cv.entities.problem[cwe]
+  - uuid: 1916bed1069b44d688d2a2d949c2e66c
+    name: 'Commvault: Collector performance'
+    graph_items:
+    - color: 1E88E5
+      item:
+        host: Commvault by HTTP
+        key: cv.api.login_time
+    - sortorder: '1'
+      color: 9C27B0
+      item:
+        host: Commvault by HTTP
+        key: cv.jobs.collect_time
