@@ -2,6 +2,13 @@
 
 A collection of Zabbix templates.
 
+## Templates
+
+| Template | Path |
+|----------|------|
+| Red Hat Satellite | [templates/redhat-satellite](templates/redhat-satellite) |
+| Commvault | [templates/commvault](templates/commvault) |
+
 ## Usage
 
 1. In Zabbix, go to **Data collection → Templates → Import**.
