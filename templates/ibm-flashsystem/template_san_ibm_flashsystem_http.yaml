@@ -1,0 +1,3690 @@
+zabbix_export:
+  version: '7.0'
+  template_groups:
+  - uuid: 9bb4394991d3549cb5c6666c6ec30962
+    name: Templates/SAN
+  templates:
+  - uuid: 0ce5bd723cbe5bd19bd4e39f4787c2ca
+    template: IBM FlashSystem by HTTP
+    name: IBM FlashSystem by HTTP
+    description: |-
+      Monitors IBM FlashSystem / Storage Virtualize (8.x, 9.1) through the REST API (HTTPS, port 7443) with two Script items - no SSH, no SNMP.
+
+      Status collector (every 5 min): node canisters, enclosures, PSUs, batteries, drives, arrays, FC/Ethernet ports, unfixed alerts, pools, MDisks, system and node performance.
+      Drive wear collector (hourly): write endurance used per drive.
+
+      Setup: create a user with the Monitor role, trust the array certificate on the Zabbix server/proxy, set {$FS.API.URL}, {$FS.API.USERNAME}, {$FS.API.PASSWORD}. See README.md.
+
+      Template version: 8.0-1
+    vendor:
+      name: Custom
+      version: 8.0-1
+    groups:
+    - name: Templates/SAN
+    items:
+    - uuid: 27ed5e3beaf7531ca111eaed60dcc334
+      name: 'FlashSystem: Get status data'
+      type: SCRIPT
+      key: fs.status.get
+      delay: 0;m/5
+      history: '0'
+      value_type: TEXT
+      trends: '0'
+      params: |
+        /*
+         * IBM FlashSystem by HTTP - common library (Storage Virtualize REST API).
+         * Zabbix Script item, Duktape engine: ES5 only.
+         *
+         * API: POST {url}/rest/v1/auth (X-Auth-Username / X-Auth-Password) -> {"token": "..."}
+         *      POST {url}/rest/v1/<command>[/<id>] (X-Auth-Token, JSON body = CLI parameters)
+         * Limits: auth 3 req/s, commands 10 req/s (HTTP 429 above). Requests are sent one at a time,
+         * at least MIN_GAP ms apart; a 429 is retried once after retryWait ms.
+         */
+        var MIN_GAP = 110;
+        var UNITS = {B: 0, KB: 1, MB: 2, GB: 3, TB: 4, PB: 5, EB: 6};
+
+        function str(v) {
+            return (v === null || v === undefined) ? '' : String(v);
+        }
+
+        function parseNum(v) {
+            var s = str(v).replace(/^\s+|\s+$/g, '');
+            if (!/^-?\d+(\.\d+)?$/.test(s)) {
+                return -1;
+            }
+            return parseFloat(s);
+        }
+
+        function parseSize(v) {
+            var m = /^\s*(\d+(?:\.\d+)?)\s*([KMGTPE]?B)?\s*$/i.exec(str(v));
+            if (!m) {
+                return -1;
+            }
+            var n = parseFloat(m[1]);
+            if (m[2]) {
+                n = n * Math.pow(1024, UNITS[m[2].toUpperCase()]);
+            }
+            return Math.round(n);
+        }
+
+        function parseTs(v) {
+            var m = /^(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})$/.exec(str(v));
+            if (!m) {
+                return 0;
+            }
+            return Date.UTC(2000 + parseInt(m[1], 10), parseInt(m[2], 10) - 1, parseInt(m[3], 10),
+                parseInt(m[4], 10), parseInt(m[5], 10), parseInt(m[6], 10)) / 1000;
+        }
+
+        var STATUS_CODES = {
+            online: 0, active: 0, ok: 0,
+            initializing: 0, expanding: 0,
+            degraded: 1, syncing: 1, rebuilding: 1,
+            offline: 2, failed: 2, inactive: 2,
+            service: 3, excluded: 3, adding: 3, pending: 3, flushing: 3
+        };
+
+        function statusCode(s) {
+            var k = str(s).toLowerCase();
+            return STATUS_CODES.hasOwnProperty(k) ? STATUS_CODES[k] : 9;
+        }
+
+        // Dates: YYMMDD (e.g. drive replacement_date) or YYMMDDHHMMSS, treated as UTC.
+        function parseDate(v) {
+            var m = /^(\d{2})(\d{2})(\d{2})$/.exec(str(v));
+            if (m) {
+                return Date.UTC(2000 + parseInt(m[1], 10), parseInt(m[2], 10) - 1, parseInt(m[3], 10)) / 1000;
+            }
+            return parseTs(v);
+        }
+
+        // Zabbix duration ("30s", "2m", "45") -> milliseconds; def when not parseable (e.g. unresolved macro).
+        function parseDuration(v, def) {
+            var m = /^\s*(\d+)\s*([smh]?)\s*$/.exec(str(v));
+            if (!m) {
+                return def;
+            }
+            return parseInt(m[1], 10) * ({'': 1000, s: 1000, m: 60000, h: 3600000})[m[2]];
+        }
+
+        function truncate(s, n) {
+            s = str(s);
+            return s.length > n ? s.substring(0, n - 3) + '...' : s;
+        }
+
+        function apiResult() {
+            return {api: {status: 0, base: '', login_time: 0, collect_time: 0, error: ''}, warnings: ''};
+        }
+
+        function sleep(ms) {
+            // Duktape has no timers: busy-wait.
+            var end = Date.now() + ms;
+            while (Date.now() < end) {
+                // wait
+            }
+        }
+
+        function Api(params) {
+            this.url = str(params.url).replace(/\/+$/, '');
+            this.username = str(params.username);
+            this.password = str(params.password);
+            this.proxy = str(params.proxy);
+            this.base = '';
+            this.token = null;
+            this.loginTime = 0;
+            this.retryWait = 1000;
+            this.lastStart = 0;
+            this.warnings = [];
+            // Zabbix HttpRequest does not verify TLS unless asked to; {$FS.TLS.VERIFY}=0 turns it off.
+            var verify = str(params.tls_verify) !== '0';
+            this.req = new HttpRequest({SSLVerifyPeer: verify, SSLVerifyHost: verify});
+            if (this.proxy !== '') {
+                this.req.setProxy(this.proxy);
+            }
+        }
+
+        Api.prototype.warn = function (msg) {
+            this.warnings.push(msg);
+            Zabbix.log(4, '[IBM FlashSystem] ' + msg);
+        };
+
+        Api.prototype.post = function (path, body, headers) {
+            var wait = this.lastStart + MIN_GAP - Date.now();
+            if (this.lastStart > 0 && wait > 0) {
+                sleep(wait);
+            }
+            this.lastStart = Date.now();
+            this.req.clearHeader();
+            for (var i = 0; i < headers.length; i++) {
+                this.req.addHeader(headers[i]);
+            }
+            var resp = this.req.post(this.url + path, body);
+            return {status: this.req.getStatus(), body: resp};
+        };
+
+        Api.prototype.login = function () {
+            var t0 = Date.now();
+            var headers = ['X-Auth-Username: ' + this.username, 'X-Auth-Password: ' + this.password];
+            var bases = ['/rest/v1', '/rest'];
+            var r = null;
+            for (var i = 0; i < bases.length; i++) {
+                r = this.post(bases[i] + '/auth', '', headers);
+                if (r.status === 429) {
+                    sleep(this.retryWait);
+                    r = this.post(bases[i] + '/auth', '', headers);
+                }
+                if (r.status !== 404) {
+                    this.base = bases[i];
+                    break;
+                }
+            }
+            if (r.status !== 200) {
+                throw new Error('Login failed: HTTP ' + r.status + ' ' + truncate(r.body, 200));
+            }
+            var data;
+            try {
+                data = JSON.parse(r.body);
+            }
+            catch (e) {
+                throw new Error('Login failed: invalid JSON');
+            }
+            if (!data || !data.token) {
+                throw new Error('Login failed: no token in response');
+            }
+            this.token = data.token;
+            this.loginTime = (Date.now() - t0) / 1000;
+        };
+
+        Api.prototype.cmd = function (name, body, id) {
+            var path = this.base + '/' + name + (id !== undefined && id !== null ? '/' + id : '');
+            var headers = ['X-Auth-Token: ' + this.token, 'Content-Type: application/json'];
+            var payload = JSON.stringify(body || {});
+            var r = this.post(path, payload, headers);
+            if (r.status === 429) {
+                sleep(this.retryWait);
+                r = this.post(path, payload, headers);
+            }
+            if (r.status !== 200) {
+                var err = new Error(name + ': HTTP ' + r.status + ' ' + truncate(r.body, 200));
+                err.httpStatus = r.status;
+                throw err;
+            }
+            try {
+                return JSON.parse(r.body);
+            }
+            catch (e) {
+                throw new Error(name + ': invalid JSON');
+            }
+        };
+
+        /*
+         * IBM FlashSystem by HTTP - status collector (fs.status.get).
+         * Health, event log, capacity and performance in one run. Requires common.js.
+         */
+
+        function list(v) {
+            return (v && v.length !== undefined) ? v : [];
+        }
+
+        function yes(v) {
+            return str(v).toLowerCase() === 'yes' ? 1 : 0;
+        }
+
+        function buildSystem(sys, nodes) {
+            // status_code only when the node list was read: a failed lsnodecanister must not look like "offline".
+            var out = {};
+            if (sys) {
+                out.name = str(sys.name);
+                out.code_level = str(sys.code_level);
+                out.product = str(sys.product_name);
+            }
+            if (nodes && nodes.length !== undefined) {
+                var up = 0;
+                for (var i = 0; i < nodes.length; i++) {
+                    if (statusCode(nodes[i].status) === 0) {
+                        up++;
+                    }
+                }
+                out.status = up > 0 ? 'online' : 'offline';
+                out.status_code = up > 0 ? 0 : 2;
+            }
+            return out;
+        }
+
+        function buildNodes(nodes) {
+            var out = [];
+            var n = list(nodes);
+            for (var i = 0; i < n.length; i++) {
+                out.push({
+                    id: str(n[i].id),
+                    name: str(n[i].name),
+                    status: str(n[i].status),
+                    status_code: statusCode(n[i].status),
+                    config_node: yes(n[i].config_node)
+                });
+            }
+            return out;
+        }
+
+        function component(key, type, name, status) {
+            return {key: key, type: type, name: name, status: str(status), status_code: statusCode(status),
+                eol_warning: 0, charge_pc: -1};
+        }
+
+        function buildComponents(encs, canisters, psus, batteries) {
+            var out = [];
+            var i, r, c;
+            for (i = 0, r = list(encs); i < r.length; i++) {
+                out.push(component('enc_' + r[i].id, 'enclosure',
+                    'Enclosure ' + r[i].id + (r[i].type ? ' (' + r[i].type + ')' : ''), r[i].status));
+            }
+            for (i = 0, r = list(canisters); i < r.length; i++) {
+                out.push(component('canister_' + r[i].enclosure_id + '_' + r[i].canister_id, 'canister',
+                    'Enclosure ' + r[i].enclosure_id + ' canister ' + r[i].canister_id, r[i].status));
+            }
+            for (i = 0, r = list(psus); i < r.length; i++) {
+                out.push(component('psu_' + r[i].enclosure_id + '_' + r[i].PSU_id, 'psu',
+                    'Enclosure ' + r[i].enclosure_id + ' PSU ' + r[i].PSU_id, r[i].status));
+            }
+            for (i = 0, r = list(batteries); i < r.length; i++) {
+                c = component('battery_' + r[i].enclosure_id + '_' + r[i].battery_id, 'battery',
+                    'Enclosure ' + r[i].enclosure_id + ' battery ' + r[i].battery_id, r[i].status);
+                c.eol_warning = yes(r[i].end_of_life_warning);
+                c.charge_pc = parseNum(r[i].percent_charged);
+                out.push(c);
+            }
+            return out;
+        }
+
+        function buildDrives(drives) {
+            var out = [];
+            var d = list(drives);
+            for (var i = 0; i < d.length; i++) {
+                var use = str(d[i].use);
+                var code = statusCode(d[i].status);
+                if (use === 'failed' && code === 0) {
+                    code = 1;
+                }
+                out.push({
+                    id: str(d[i].id),
+                    name: 'Drive ' + d[i].id + (d[i].enclosure_id ? ' (enclosure ' + d[i].enclosure_id + ' slot ' + d[i].slot_id + ')' : ''),
+                    status: str(d[i].status),
+                    status_code: code,
+                    use: use,
+                    failed: use === 'failed' ? 1 : 0,
+                    tech: str(d[i].tech_type)
+                });
+            }
+            return out;
+        }
+
+        function buildArrays(arrays, members, details) {
+            var out = [];
+            var a = list(arrays);
+            var m = list(members);
+            details = details || {};
+            for (var i = 0; i < a.length; i++) {
+                var id = str(a[i].mdisk_id);
+                var det = details.hasOwnProperty(id) ? details[id] : a[i];
+                var spareOk = 1;
+                // Distributed RAID: rebuild areas (detailed view only). Traditional RAID: member spare protection.
+                var avail = parseNum(det.rebuild_areas_available);
+                var goal = parseNum(det.rebuild_areas_goal);
+                if (avail >= 0 && goal >= 0 && avail < goal) {
+                    spareOk = 0;
+                }
+                var spareGoal = parseNum(det.spare_goal);
+                for (var j = 0; j < m.length; j++) {
+                    if (str(m[j].mdisk_id) !== id) {
+                        continue;
+                    }
+                    var prot = parseNum(m[j].spare_protection);
+                    if (str(m[j].balanced).toLowerCase() === 'no' || prot === 0 || (spareGoal > 0 && prot >= 0 && prot < spareGoal)) {
+                        spareOk = 0;
+                    }
+                }
+                out.push({
+                    id: id,
+                    name: str(a[i].mdisk_name),
+                    status: str(a[i].status),
+                    status_code: statusCode(a[i].status),
+                    raid_status_code: statusCode(a[i].raid_status),
+                    redundancy: parseNum(a[i].redundancy),
+                    spare_ok: spareOk
+                });
+            }
+            return out;
+        }
+
+        function buildPorts(fc, eth) {
+            var out = [];
+            var seen = {};
+            var i, r, key, st;
+            for (i = 0, r = list(fc); i < r.length; i++) {
+                key = 'fc_' + r[i].node_id + '_' + r[i].port_id;
+                st = str(r[i].status);
+                out.push({key: key, type: 'fc', name: r[i].node_name + ' FC port ' + r[i].port_id, status: st,
+                    up: st.toLowerCase() === 'active' ? 1 : 0, speed: str(r[i].port_speed)});
+            }
+            for (i = 0, r = list(eth); i < r.length; i++) {
+                key = 'eth_' + r[i].node_id + '_' + (r[i].port_id !== undefined ? r[i].port_id : r[i].id);
+                if (seen[key] || str(r[i].failover) === 'yes') {
+                    continue;
+                }
+                seen[key] = true;
+                st = str(r[i].link_state);
+                out.push({key: key, type: 'eth', name: r[i].node_name + ' Ethernet port ' + key.split('_')[2], status: st,
+                    up: st.toLowerCase() === 'active' ? 1 : 0, speed: str(r[i].speed)});
+            }
+            return out;
+        }
+
+        function buildEvents(events) {
+            var out = [];
+            var e = list(events);
+            for (var i = 0; i < e.length; i++) {
+                if (str(e[i].status).toLowerCase() !== 'alert' || str(e[i].fixed).toLowerCase() !== 'no') {
+                    continue;
+                }
+                var code = str(e[i].error_code);
+                var obj = str(e[i].object_name) !== '' ? str(e[i].object_name) : str(e[i].object_id);
+                out.push({
+                    seq: str(e[i].sequence_number),
+                    error_code: code,
+                    type: code !== '' ? 'error' : 'warning',
+                    text: truncate(e[i].description, 255),
+                    object: (str(e[i].object_type) + ' ' + obj).replace(/^\s+|\s+$/g, ''),
+                    last: parseTs(e[i].last_timestamp)
+                });
+            }
+            return out;
+        }
+
+        function pct(part, whole) {
+            if (part < 0 || whole <= 0) {
+                return -1;
+            }
+            return Math.round(part / whole * 10000) / 100;
+        }
+
+        function buildPools(pools) {
+            var out = [];
+            var p = list(pools);
+            for (var i = 0; i < p.length; i++) {
+                var cap = parseSize(p[i].capacity);
+                var free = parseSize(p[i].free_capacity);
+                var used = (cap >= 0 && free >= 0) ? cap - free : parseSize(p[i].used_capacity);
+                var pcap = parseSize(p[i].physical_capacity);
+                var pfree = parseSize(p[i].physical_free_capacity);
+                var pused = (pcap > 0 && pfree >= 0) ? pcap - pfree : -1;
+                var lp = pct(used, cap);
+                var pp = pcap > 0 ? pct(pused, pcap) : -1;
+                out.push({
+                    id: str(p[i].id),
+                    name: str(p[i].name),
+                    status_code: statusCode(p[i].status),
+                    cap: cap,
+                    used: used,
+                    pused: lp,
+                    phys_cap: pcap > 0 ? pcap : -1,
+                    phys_used: pused,
+                    phys_pused: pp,
+                    pused_max: Math.max(lp, pp),
+                    compression_ratio: (pused > 0 && used >= 0) ? Math.round(used / pused * 100) / 100 : -1,
+                    overalloc: parseNum(p[i].overallocation)
+                });
+            }
+            return out;
+        }
+
+        function buildMdisks(mdisks) {
+            var out = [];
+            var m = list(mdisks);
+            for (var i = 0; i < m.length; i++) {
+                out.push({id: str(m[i].id), name: str(m[i].name), status: str(m[i].status), status_code: statusCode(m[i].status)});
+            }
+            return out;
+        }
+
+        function buildPerf(sysStats, nodeStats) {
+            var out = {system: {}, nodes: []};
+            var idx = {};
+            var i, r, n;
+            for (i = 0, r = list(sysStats); i < r.length; i++) {
+                out.system[str(r[i].stat_name)] = {cur: parseNum(r[i].stat_current), peak: parseNum(r[i].stat_peak)};
+            }
+            for (i = 0, r = list(nodeStats); i < r.length; i++) {
+                var id = str(r[i].node_id);
+                if (!idx.hasOwnProperty(id)) {
+                    idx[id] = out.nodes.length;
+                    out.nodes.push({id: id, name: str(r[i].node_name), stats: {}});
+                }
+                n = out.nodes[idx[id]];
+                n.stats[str(r[i].stat_name)] = {cur: parseNum(r[i].stat_current), peak: parseNum(r[i].stat_peak)};
+            }
+            return out;
+        }
+
+        var EVENT_FILTER = {alert: 'yes', message: 'no', monitoring: 'no', expired: 'no', fixed: 'no'};
+
+        function has(v) {
+            return v !== null && v !== undefined;
+        }
+
+        /*
+         * A section whose command failed is left out of the output (not sent as an empty list):
+         * dependent items and discovery then discard the value and keep their entities,
+         * instead of reporting everything as gone or offline.
+         */
+        function main(params) {
+            var t0 = Date.now();
+            var result = apiResult();
+            var api = null;
+            var raw = {};
+            var i;
+
+            function get(name, body, id) {
+                try {
+                    return api.cmd(name, body, id);
+                }
+                catch (e) {
+                    api.warn(str(e.message || e));
+                    return null;
+                }
+            }
+
+            try {
+                api = new Api(params);
+                api.login();
+            }
+            catch (err) {
+                result.api.error = truncate(str(err && err.message ? err.message : err), 1000);
+                if (api) {
+                    result.api.login_time = api.loginTime;
+                }
+                Zabbix.log(3, '[IBM FlashSystem] Status collection failed: ' + result.api.error);
+                result.api.collect_time = (Date.now() - t0) / 1000;
+                return JSON.stringify(result);
+            }
+            result.api.base = api.base;
+
+            raw.lssystem = get('lssystem');
+            raw.lsnodecanister = get('lsnodecanister');
+            raw.lsenclosure = get('lsenclosure');
+            raw.lsenclosurecanister = get('lsenclosurecanister');
+            raw.lsenclosurepsu = get('lsenclosurepsu');
+            raw.lsenclosurebattery = get('lsenclosurebattery');
+            raw.lsdrive = get('lsdrive');
+            raw.lsarray = get('lsarray');
+            raw.details = {};
+            for (i = 0; i < list(raw.lsarray).length; i++) {
+                if (str(raw.lsarray[i].distributed).toLowerCase() === 'yes') {
+                    var det = get('lsarray', {}, str(raw.lsarray[i].mdisk_id));
+                    if (det) {
+                        raw.details[str(raw.lsarray[i].mdisk_id)] = det;
+                    }
+                }
+            }
+            raw.lsarraymember = get('lsarraymember');
+            raw.lsportfc = get('lsportfc');
+
+            // Ethernet ports: lsportethernet on newer code levels; lsportip only when the command does not exist.
+            try {
+                raw.eth = api.cmd('lsportethernet');
+            }
+            catch (e1) {
+                if (e1.httpStatus === 404) {
+                    raw.eth = get('lsportip');
+                }
+                else {
+                    api.warn(str(e1.message || e1));
+                    raw.eth = null;
+                }
+            }
+
+            // Unfixed alerts; the unfiltered log only when the array rejects the filter (HTTP 400).
+            try {
+                raw.lseventlog = api.cmd('lseventlog', EVENT_FILTER);
+            }
+            catch (e2) {
+                if (e2.httpStatus === 400) {
+                    raw.lseventlog = get('lseventlog');
+                }
+                else {
+                    api.warn(str(e2.message || e2));
+                    raw.lseventlog = null;
+                }
+            }
+
+            raw.lsmdiskgrp = get('lsmdiskgrp', {bytes: true});
+            raw.lsmdisk = get('lsmdisk', {bytes: true});
+            raw.lssystemstats = get('lssystemstats');
+            raw.lsnodecanisterstats = get('lsnodecanisterstats');
+
+            result.api.status = 1;
+            result.api.login_time = api.loginTime;
+            result.system = buildSystem(raw.lssystem, raw.lsnodecanister);
+            if (has(raw.lsnodecanister)) {
+                result.nodes = buildNodes(raw.lsnodecanister);
+            }
+            if (has(raw.lsenclosure) || has(raw.lsenclosurecanister) || has(raw.lsenclosurepsu) || has(raw.lsenclosurebattery)) {
+                result.components = buildComponents(raw.lsenclosure, raw.lsenclosurecanister, raw.lsenclosurepsu,
+                    raw.lsenclosurebattery);
+            }
+            if (has(raw.lsdrive)) {
+                result.drives = buildDrives(raw.lsdrive);
+            }
+            if (has(raw.lsarray)) {
+                result.arrays = buildArrays(raw.lsarray, raw.lsarraymember, raw.details);
+            }
+            if (has(raw.lsportfc) || has(raw.eth)) {
+                result.ports = buildPorts(raw.lsportfc, raw.eth);
+            }
+            if (has(raw.lseventlog)) {
+                result.events = buildEvents(raw.lseventlog);
+                result.events_count = result.events.length;
+            }
+            if (has(raw.lsmdiskgrp)) {
+                result.pools = buildPools(raw.lsmdiskgrp);
+            }
+            if (has(raw.lsmdisk)) {
+                result.mdisks = buildMdisks(raw.lsmdisk);
+            }
+            if (has(raw.lssystemstats) || has(raw.lsnodecanisterstats)) {
+                result.perf = buildPerf(raw.lssystemstats, raw.lsnodecanisterstats);
+            }
+            result.warnings = api.warnings.join('; ');
+            result.api.collect_time = (Date.now() - t0) / 1000;
+            return JSON.stringify(result);
+        }
+
+        return main(JSON.parse(value));
+      description: Logs in to the Storage Virtualize REST API and collects hardware health, unfixed alerts, capacity and performance statistics in one run (every 5 minutes, at minutes 0, 5, 10, ...).
+      timeout: '{$FS.API.TIMEOUT}'
+      parameters:
+      - name: url
+        value: '{$FS.API.URL}'
+      - name: username
+        value: '{$FS.API.USERNAME}'
+      - name: password
+        value: '{$FS.API.PASSWORD}'
+      - name: proxy
+        value: '{$FS.HTTP.PROXY}'
+      - name: tls_verify
+        value: '{$FS.TLS.VERIFY}'
+      tags:
+      - tag: component
+        value: raw
+    - uuid: 6d4a000b5993595bba1b6121773c9c41
+      name: 'FlashSystem: Get drive wear data'
+      type: SCRIPT
+      key: fs.drive.get
+      delay: 0;m2
+      history: '0'
+      value_type: TEXT
+      trends: '0'
+      params: |
+        /*
+         * IBM FlashSystem by HTTP - common library (Storage Virtualize REST API).
+         * Zabbix Script item, Duktape engine: ES5 only.
+         *
+         * API: POST {url}/rest/v1/auth (X-Auth-Username / X-Auth-Password) -> {"token": "..."}
+         *      POST {url}/rest/v1/<command>[/<id>] (X-Auth-Token, JSON body = CLI parameters)
+         * Limits: auth 3 req/s, commands 10 req/s (HTTP 429 above). Requests are sent one at a time,
+         * at least MIN_GAP ms apart; a 429 is retried once after retryWait ms.
+         */
+        var MIN_GAP = 110;
+        var UNITS = {B: 0, KB: 1, MB: 2, GB: 3, TB: 4, PB: 5, EB: 6};
+
+        function str(v) {
+            return (v === null || v === undefined) ? '' : String(v);
+        }
+
+        function parseNum(v) {
+            var s = str(v).replace(/^\s+|\s+$/g, '');
+            if (!/^-?\d+(\.\d+)?$/.test(s)) {
+                return -1;
+            }
+            return parseFloat(s);
+        }
+
+        function parseSize(v) {
+            var m = /^\s*(\d+(?:\.\d+)?)\s*([KMGTPE]?B)?\s*$/i.exec(str(v));
+            if (!m) {
+                return -1;
+            }
+            var n = parseFloat(m[1]);
+            if (m[2]) {
+                n = n * Math.pow(1024, UNITS[m[2].toUpperCase()]);
+            }
+            return Math.round(n);
+        }
+
+        function parseTs(v) {
+            var m = /^(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})$/.exec(str(v));
+            if (!m) {
+                return 0;
+            }
+            return Date.UTC(2000 + parseInt(m[1], 10), parseInt(m[2], 10) - 1, parseInt(m[3], 10),
+                parseInt(m[4], 10), parseInt(m[5], 10), parseInt(m[6], 10)) / 1000;
+        }
+
+        var STATUS_CODES = {
+            online: 0, active: 0, ok: 0,
+            initializing: 0, expanding: 0,
+            degraded: 1, syncing: 1, rebuilding: 1,
+            offline: 2, failed: 2, inactive: 2,
+            service: 3, excluded: 3, adding: 3, pending: 3, flushing: 3
+        };
+
+        function statusCode(s) {
+            var k = str(s).toLowerCase();
+            return STATUS_CODES.hasOwnProperty(k) ? STATUS_CODES[k] : 9;
+        }
+
+        // Dates: YYMMDD (e.g. drive replacement_date) or YYMMDDHHMMSS, treated as UTC.
+        function parseDate(v) {
+            var m = /^(\d{2})(\d{2})(\d{2})$/.exec(str(v));
+            if (m) {
+                return Date.UTC(2000 + parseInt(m[1], 10), parseInt(m[2], 10) - 1, parseInt(m[3], 10)) / 1000;
+            }
+            return parseTs(v);
+        }
+
+        // Zabbix duration ("30s", "2m", "45") -> milliseconds; def when not parseable (e.g. unresolved macro).
+        function parseDuration(v, def) {
+            var m = /^\s*(\d+)\s*([smh]?)\s*$/.exec(str(v));
+            if (!m) {
+                return def;
+            }
+            return parseInt(m[1], 10) * ({'': 1000, s: 1000, m: 60000, h: 3600000})[m[2]];
+        }
+
+        function truncate(s, n) {
+            s = str(s);
+            return s.length > n ? s.substring(0, n - 3) + '...' : s;
+        }
+
+        function apiResult() {
+            return {api: {status: 0, base: '', login_time: 0, collect_time: 0, error: ''}, warnings: ''};
+        }
+
+        function sleep(ms) {
+            // Duktape has no timers: busy-wait.
+            var end = Date.now() + ms;
+            while (Date.now() < end) {
+                // wait
+            }
+        }
+
+        function Api(params) {
+            this.url = str(params.url).replace(/\/+$/, '');
+            this.username = str(params.username);
+            this.password = str(params.password);
+            this.proxy = str(params.proxy);
+            this.base = '';
+            this.token = null;
+            this.loginTime = 0;
+            this.retryWait = 1000;
+            this.lastStart = 0;
+            this.warnings = [];
+            // Zabbix HttpRequest does not verify TLS unless asked to; {$FS.TLS.VERIFY}=0 turns it off.
+            var verify = str(params.tls_verify) !== '0';
+            this.req = new HttpRequest({SSLVerifyPeer: verify, SSLVerifyHost: verify});
+            if (this.proxy !== '') {
+                this.req.setProxy(this.proxy);
+            }
+        }
+
+        Api.prototype.warn = function (msg) {
+            this.warnings.push(msg);
+            Zabbix.log(4, '[IBM FlashSystem] ' + msg);
+        };
+
+        Api.prototype.post = function (path, body, headers) {
+            var wait = this.lastStart + MIN_GAP - Date.now();
+            if (this.lastStart > 0 && wait > 0) {
+                sleep(wait);
+            }
+            this.lastStart = Date.now();
+            this.req.clearHeader();
+            for (var i = 0; i < headers.length; i++) {
+                this.req.addHeader(headers[i]);
+            }
+            var resp = this.req.post(this.url + path, body);
+            return {status: this.req.getStatus(), body: resp};
+        };
+
+        Api.prototype.login = function () {
+            var t0 = Date.now();
+            var headers = ['X-Auth-Username: ' + this.username, 'X-Auth-Password: ' + this.password];
+            var bases = ['/rest/v1', '/rest'];
+            var r = null;
+            for (var i = 0; i < bases.length; i++) {
+                r = this.post(bases[i] + '/auth', '', headers);
+                if (r.status === 429) {
+                    sleep(this.retryWait);
+                    r = this.post(bases[i] + '/auth', '', headers);
+                }
+                if (r.status !== 404) {
+                    this.base = bases[i];
+                    break;
+                }
+            }
+            if (r.status !== 200) {
+                throw new Error('Login failed: HTTP ' + r.status + ' ' + truncate(r.body, 200));
+            }
+            var data;
+            try {
+                data = JSON.parse(r.body);
+            }
+            catch (e) {
+                throw new Error('Login failed: invalid JSON');
+            }
+            if (!data || !data.token) {
+                throw new Error('Login failed: no token in response');
+            }
+            this.token = data.token;
+            this.loginTime = (Date.now() - t0) / 1000;
+        };
+
+        Api.prototype.cmd = function (name, body, id) {
+            var path = this.base + '/' + name + (id !== undefined && id !== null ? '/' + id : '');
+            var headers = ['X-Auth-Token: ' + this.token, 'Content-Type: application/json'];
+            var payload = JSON.stringify(body || {});
+            var r = this.post(path, payload, headers);
+            if (r.status === 429) {
+                sleep(this.retryWait);
+                r = this.post(path, payload, headers);
+            }
+            if (r.status !== 200) {
+                var err = new Error(name + ': HTTP ' + r.status + ' ' + truncate(r.body, 200));
+                err.httpStatus = r.status;
+                throw err;
+            }
+            try {
+                return JSON.parse(r.body);
+            }
+            catch (e) {
+                throw new Error(name + ': invalid JSON');
+            }
+        };
+
+        /*
+         * IBM FlashSystem by HTTP - drive wear collector (fs.drive.get).
+         * One lsdrive/<id> detail call per drive in use: write endurance used (%) and replacement date.
+         * Requires common.js.
+         */
+
+        function buildWear(detail) {
+            detail = detail || {};
+            return {
+                wear_pc: parseNum(detail.write_endurance_used),
+                replacement_date: parseDate(detail.replacement_date)
+            };
+        }
+
+        function main(params) {
+            var t0 = Date.now();
+            var result = apiResult();
+            var api = null;
+            result.drives = [];
+
+            try {
+                api = new Api(params);
+                api.login();
+                result.api.base = api.base;
+                // Stop before the item timeout ({$FS.DRIVE.TIMEOUT}) so a large array returns partial data, not nothing.
+                var budget = parseDuration(params.timeout, 60000) * 0.8;
+                var drives = api.cmd('lsdrive');
+                drives = (drives && drives.length !== undefined) ? drives : [];
+                for (var i = 0; i < drives.length; i++) {
+                    var d = drives[i];
+                    if (str(d.use) === 'unused') {
+                        continue;
+                    }
+                    if (Date.now() - t0 > budget) {
+                        api.warn('drive details incomplete: time budget of ' + Math.round(budget / 1000) + 's reached after '
+                            + result.drives.length + ' drives');
+                        break;
+                    }
+                    try {
+                        var w = buildWear(api.cmd('lsdrive', {}, str(d.id)));
+                        result.drives.push({
+                            id: str(d.id),
+                            name: 'Drive ' + d.id + (d.enclosure_id ? ' (enclosure ' + d.enclosure_id + ' slot ' + d.slot_id + ')' : ''),
+                            wear_pc: w.wear_pc,
+                            replacement_date: w.replacement_date
+                        });
+                    }
+                    catch (e) {
+                        api.warn(str(e.message || e).replace(/^lsdrive:/, 'lsdrive ' + d.id + ':'));
+                    }
+                }
+                result.api.status = 1;
+                result.api.login_time = api.loginTime;
+            }
+            catch (err) {
+                result.api.status = 0;
+                result.api.error = truncate(str(err && err.message ? err.message : err), 1000);
+                Zabbix.log(3, '[IBM FlashSystem] Drive collection failed: ' + result.api.error);
+            }
+
+            result.warnings = api ? api.warnings.join('; ') : '';
+            result.api.collect_time = (Date.now() - t0) / 1000;
+            return JSON.stringify(result);
+        }
+
+        return main(JSON.parse(value));
+      description: 'Reads lsdrive/<id> for every drive in use: write endurance used and replacement date (once per hour, at minute 2, so it never starts together with the status collector).'
+      timeout: '{$FS.DRIVE.TIMEOUT}'
+      parameters:
+      - name: url
+        value: '{$FS.API.URL}'
+      - name: username
+        value: '{$FS.API.USERNAME}'
+      - name: password
+        value: '{$FS.API.PASSWORD}'
+      - name: proxy
+        value: '{$FS.HTTP.PROXY}'
+      - name: tls_verify
+        value: '{$FS.TLS.VERIFY}'
+      - name: timeout
+        value: '{$FS.DRIVE.TIMEOUT}'
+      tags:
+      - tag: component
+        value: raw
+    - uuid: d10614a2ed0056adbb497823731489ea
+      name: 'FlashSystem: API status'
+      type: DEPENDENT
+      key: fs.api.status
+      delay: '0'
+      value_type: UNSIGNED
+      description: 1 - status collector logged in and ran, 0 - login or transport failed (see "API error").
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.api.status
+      master_item:
+        key: fs.status.get
+      tags:
+      - tag: component
+        value: api
+      triggers:
+      - uuid: 574b0d7d192b5d0abaf2c670952ebe53
+        expression: max(/IBM FlashSystem by HTTP/fs.api.status,#2)=0
+        name: 'FlashSystem: Status collector failed (API unavailable or login failed)'
+        priority: HIGH
+        description: 'The last two runs of the status collector could not log in to the REST API. Check "FlashSystem: API error", the address, the user and the TLS certificate.'
+        tags:
+        - tag: scope
+          value: availability
+      - uuid: db6dc322c0345fdbbc77cac1ee160589
+        expression: nodata(/IBM FlashSystem by HTTP/fs.api.status,{$FS.NODATA.TIME})=1
+        name: 'FlashSystem: No data from the status collector for {$FS.NODATA.TIME}'
+        priority: AVERAGE
+        description: The status collector returned nothing (script timeout, proxy down or item disabled).
+        tags:
+        - tag: scope
+          value: availability
+    - uuid: f451045bb5a85a7fa84a7d6e0fd30822
+      name: 'FlashSystem: API error'
+      type: DEPENDENT
+      key: fs.api.error
+      delay: '0'
+      value_type: TEXT
+      trends: '0'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.api.error
+      - type: DISCARD_UNCHANGED_HEARTBEAT
+        parameters:
+        - 1h
+      master_item:
+        key: fs.status.get
+      tags:
+      - tag: component
+        value: api
+    - uuid: 95d5b8e024d75ee3a0f5b72abaf8b035
+      name: 'FlashSystem: API login time'
+      type: DEPENDENT
+      key: fs.api.login_time
+      delay: '0'
+      value_type: FLOAT
+      units: s
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.api.login_time
+      master_item:
+        key: fs.status.get
+      tags:
+      - tag: component
+        value: api
+    - uuid: 25d98a03e2185db8ad5fb210d593c80c
+      name: 'FlashSystem: Status collection time'
+      type: DEPENDENT
+      key: fs.api.collect_time
+      delay: '0'
+      value_type: FLOAT
+      units: s
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.api.collect_time
+      master_item:
+        key: fs.status.get
+      tags:
+      - tag: component
+        value: api
+    - uuid: f1ae9bdc92d1523fbe288aed22e0c8a6
+      name: 'FlashSystem: Collector warnings'
+      type: DEPENDENT
+      key: fs.api.warnings
+      delay: '0'
+      value_type: TEXT
+      trends: '0'
+      description: Commands that failed in the last run of the status collector. Only those sections stop updating.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.warnings
+      master_item:
+        key: fs.status.get
+      tags:
+      - tag: component
+        value: api
+      triggers:
+      - uuid: 9f40fc9967515e5ea62fdfa9a7fce6f1
+        expression: length(last(/IBM FlashSystem by HTTP/fs.api.warnings))>0
+        name: 'FlashSystem: Status collector reported warnings'
+        opdata: '{ITEM.LASTVALUE1}'
+        priority: INFO
+        description: Some commands failed; their data is not updated. See the item value.
+        dependencies:
+        - name: 'FlashSystem: Status collector failed (API unavailable or login failed)'
+          expression: max(/IBM FlashSystem by HTTP/fs.api.status,#2)=0
+        tags:
+        - tag: scope
+          value: notice
+    - uuid: 9c12a2814a815c479014193f8a70d6af
+      name: 'FlashSystem: Drive collector API status'
+      type: DEPENDENT
+      key: fs.drive.api.status
+      delay: '0'
+      value_type: UNSIGNED
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.api.status
+      master_item:
+        key: fs.drive.get
+      tags:
+      - tag: component
+        value: api
+      triggers:
+      - uuid: 1293113c841654538d303695d3f95aeb
+        expression: max(/IBM FlashSystem by HTTP/fs.drive.api.status,#2)=0
+        name: 'FlashSystem: Drive wear collector failed'
+        priority: AVERAGE
+        description: The last two runs of the hourly drive wear collector failed.
+        dependencies:
+        - name: 'FlashSystem: Status collector failed (API unavailable or login failed)'
+          expression: max(/IBM FlashSystem by HTTP/fs.api.status,#2)=0
+        tags:
+        - tag: scope
+          value: availability
+      - uuid: a06571e4b01156b39e50fb9bed478bbd
+        expression: nodata(/IBM FlashSystem by HTTP/fs.drive.api.status,{$FS.DRIVE.NODATA.TIME})=1
+        name: 'FlashSystem: No data from the drive wear collector for {$FS.DRIVE.NODATA.TIME}'
+        priority: AVERAGE
+        dependencies:
+        - name: 'FlashSystem: No data from the status collector for {$FS.NODATA.TIME}'
+          expression: nodata(/IBM FlashSystem by HTTP/fs.api.status,{$FS.NODATA.TIME})=1
+        tags:
+        - tag: scope
+          value: availability
+    - uuid: 2aeae7ba889652378cfe2d88e59e5239
+      name: 'FlashSystem: Drive collector API error'
+      type: DEPENDENT
+      key: fs.drive.api.error
+      delay: '0'
+      value_type: TEXT
+      trends: '0'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.api.error
+      - type: DISCARD_UNCHANGED_HEARTBEAT
+        parameters:
+        - 6h
+      master_item:
+        key: fs.drive.get
+      tags:
+      - tag: component
+        value: api
+    - uuid: 4ef1d5a021165be19406a6f70b97cfad
+      name: 'FlashSystem: Drive collector warnings'
+      type: DEPENDENT
+      key: fs.drive.api.warnings
+      delay: '0'
+      value_type: TEXT
+      trends: '0'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.warnings
+      master_item:
+        key: fs.drive.get
+      tags:
+      - tag: component
+        value: api
+      triggers:
+      - uuid: 6a8fc9bfa7e85496a1b074dd7ffe9d3c
+        expression: length(last(/IBM FlashSystem by HTTP/fs.drive.api.warnings))>0
+        name: 'FlashSystem: Drive wear collector reported warnings'
+        opdata: '{ITEM.LASTVALUE1}'
+        priority: INFO
+        dependencies:
+        - name: 'FlashSystem: Drive wear collector failed'
+          expression: max(/IBM FlashSystem by HTTP/fs.drive.api.status,#2)=0
+        tags:
+        - tag: scope
+          value: notice
+    - uuid: d3280cb70e7458349e1818f921164a17
+      name: 'FlashSystem: System name'
+      type: DEPENDENT
+      key: fs.system.name
+      delay: '0'
+      value_type: CHAR
+      trends: '0'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.system.name
+        error_handler: DISCARD_VALUE
+      - type: DISCARD_UNCHANGED_HEARTBEAT
+        parameters:
+        - 1d
+      master_item:
+        key: fs.status.get
+      tags:
+      - tag: component
+        value: system
+    - uuid: 4990f5a653265e6abc0ee886935db306
+      name: 'FlashSystem: Code level'
+      type: DEPENDENT
+      key: fs.system.code_level
+      delay: '0'
+      value_type: CHAR
+      trends: '0'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.system.code_level
+        error_handler: DISCARD_VALUE
+      - type: DISCARD_UNCHANGED_HEARTBEAT
+        parameters:
+        - 1d
+      master_item:
+        key: fs.status.get
+      tags:
+      - tag: component
+        value: system
+    - uuid: 55a72159882e5651afba71923dedf730
+      name: 'FlashSystem: Product'
+      type: DEPENDENT
+      key: fs.system.product
+      delay: '0'
+      value_type: CHAR
+      trends: '0'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.system.product
+        error_handler: DISCARD_VALUE
+      - type: DISCARD_UNCHANGED_HEARTBEAT
+        parameters:
+        - 1d
+      master_item:
+        key: fs.status.get
+      tags:
+      - tag: component
+        value: system
+    - uuid: 66d27ab79dcc51f4bc93804d56b779d5
+      name: 'FlashSystem: System status'
+      type: DEPENDENT
+      key: fs.system.status
+      delay: '0'
+      value_type: UNSIGNED
+      description: Online while at least one node canister is online.
+      valuemap:
+        name: FlashSystem status
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.system.status_code
+        error_handler: DISCARD_VALUE
+      - type: DISCARD_UNCHANGED_HEARTBEAT
+        parameters:
+        - 1h
+      master_item:
+        key: fs.status.get
+      tags:
+      - tag: component
+        value: system
+      triggers:
+      - uuid: 82b126651d9e5402a288f4851c623788
+        expression: last(/IBM FlashSystem by HTTP/fs.system.status)>=1
+        name: 'FlashSystem: System is not online'
+        opdata: '{ITEM.LASTVALUE1}'
+        priority: HIGH
+        description: No node canister reports online. The array does not serve I/O.
+        dependencies:
+        - name: 'FlashSystem: Status collector failed (API unavailable or login failed)'
+          expression: max(/IBM FlashSystem by HTTP/fs.api.status,#2)=0
+        - name: 'FlashSystem: No data from the status collector for {$FS.NODATA.TIME}'
+          expression: nodata(/IBM FlashSystem by HTTP/fs.api.status,{$FS.NODATA.TIME})=1
+        tags:
+        - tag: scope
+          value: availability
+    - uuid: a931e915e3eb504f86195d4569281708
+      name: 'FlashSystem: Unfixed alerts'
+      type: DEPENDENT
+      key: fs.events.count
+      delay: '0'
+      value_type: UNSIGNED
+      description: Number of unfixed alerts in the event log.
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.events_count
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: fs.status.get
+      tags:
+      - tag: component
+        value: events
+    - uuid: fff91c379880544ba69cb64aa6c9a5e7
+      name: 'FlashSystem: CPU utilization'
+      type: DEPENDENT
+      key: fs.perf[cpu_pc,cur]
+      delay: '0'
+      value_type: FLOAT
+      units: '%'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.perf.system.cpu_pc.cur
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: fs.status.get
+      tags:
+      - tag: component
+        value: performance
+      triggers:
+      - uuid: 3247834c02c95cb891ada7e7397c2643
+        expression: avg(/IBM FlashSystem by HTTP/fs.perf[cpu_pc,cur],{$FS.PERF.TIME})>{$FS.CPU.HIGH}
+        name: 'FlashSystem: CPU utilization is too high (over {$FS.CPU.HIGH} for {$FS.PERF.TIME})'
+        opdata: 'Current: {ITEM.LASTVALUE1}'
+        priority: HIGH
+        description: Average over {$FS.PERF.TIME}. Recovers below 80% of the threshold.
+        recovery_mode: RECOVERY_EXPRESSION
+        recovery_expression: avg(/IBM FlashSystem by HTTP/fs.perf[cpu_pc,cur],{$FS.PERF.TIME})<{$FS.CPU.HIGH}*0.8
+        dependencies:
+        - name: 'FlashSystem: Status collector failed (API unavailable or login failed)'
+          expression: max(/IBM FlashSystem by HTTP/fs.api.status,#2)=0
+        - name: 'FlashSystem: No data from the status collector for {$FS.NODATA.TIME}'
+          expression: nodata(/IBM FlashSystem by HTTP/fs.api.status,{$FS.NODATA.TIME})=1
+        tags:
+        - tag: scope
+          value: performance
+      - uuid: 45e73c331a525ba08ccb0be3ddfda188
+        expression: avg(/IBM FlashSystem by HTTP/fs.perf[cpu_pc,cur],{$FS.PERF.TIME})>{$FS.CPU.WARN}
+        name: 'FlashSystem: CPU utilization is high (over {$FS.CPU.WARN} for {$FS.PERF.TIME})'
+        opdata: 'Current: {ITEM.LASTVALUE1}'
+        priority: WARNING
+        description: Average over {$FS.PERF.TIME}. Recovers below 80% of the threshold.
+        recovery_mode: RECOVERY_EXPRESSION
+        recovery_expression: avg(/IBM FlashSystem by HTTP/fs.perf[cpu_pc,cur],{$FS.PERF.TIME})<{$FS.CPU.WARN}*0.8
+        dependencies:
+        - name: 'FlashSystem: Status collector failed (API unavailable or login failed)'
+          expression: max(/IBM FlashSystem by HTTP/fs.api.status,#2)=0
+        - name: 'FlashSystem: No data from the status collector for {$FS.NODATA.TIME}'
+          expression: nodata(/IBM FlashSystem by HTTP/fs.api.status,{$FS.NODATA.TIME})=1
+        - name: 'FlashSystem: CPU utilization is too high (over {$FS.CPU.HIGH} for {$FS.PERF.TIME})'
+          expression: avg(/IBM FlashSystem by HTTP/fs.perf[cpu_pc,cur],{$FS.PERF.TIME})>{$FS.CPU.HIGH}
+        tags:
+        - tag: scope
+          value: performance
+    - uuid: b378b2a433795f1ab83e63d713e9f533
+      name: 'FlashSystem: CPU utilization (5 min peak)'
+      type: DEPENDENT
+      key: fs.perf[cpu_pc,peak]
+      delay: '0'
+      value_type: FLOAT
+      units: '%'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.perf.system.cpu_pc.peak
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: fs.status.get
+      tags:
+      - tag: component
+        value: performance
+    - uuid: 9a8ad7f1703d59ba86a22dca1b2d52ac
+      name: 'FlashSystem: Volume IOPS'
+      type: DEPENDENT
+      key: fs.perf[vdisk_io,cur]
+      delay: '0'
+      value_type: FLOAT
+      units: '!iops'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.perf.system.vdisk_io.cur
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: fs.status.get
+      tags:
+      - tag: component
+        value: performance
+    - uuid: c1921410be1058919f499919647f1142
+      name: 'FlashSystem: Volume IOPS (5 min peak)'
+      type: DEPENDENT
+      key: fs.perf[vdisk_io,peak]
+      delay: '0'
+      value_type: FLOAT
+      units: '!iops'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.perf.system.vdisk_io.peak
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: fs.status.get
+      tags:
+      - tag: component
+        value: performance
+    - uuid: e62ae99da8c558af9cef7c665cef8f43
+      name: 'FlashSystem: Volume read IOPS'
+      type: DEPENDENT
+      key: fs.perf[vdisk_r_io,cur]
+      delay: '0'
+      value_type: FLOAT
+      units: '!iops'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.perf.system.vdisk_r_io.cur
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: fs.status.get
+      tags:
+      - tag: component
+        value: performance
+    - uuid: 163a8816e3a25a7fbbe73cedf97e56fa
+      name: 'FlashSystem: Volume read IOPS (5 min peak)'
+      type: DEPENDENT
+      key: fs.perf[vdisk_r_io,peak]
+      delay: '0'
+      value_type: FLOAT
+      units: '!iops'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.perf.system.vdisk_r_io.peak
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: fs.status.get
+      tags:
+      - tag: component
+        value: performance
+    - uuid: 4c087fe28a975199bc3ffe1495d58b70
+      name: 'FlashSystem: Volume write IOPS'
+      type: DEPENDENT
+      key: fs.perf[vdisk_w_io,cur]
+      delay: '0'
+      value_type: FLOAT
+      units: '!iops'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.perf.system.vdisk_w_io.cur
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: fs.status.get
+      tags:
+      - tag: component
+        value: performance
+    - uuid: 6d89b275e03c5ada99626d9d82d0381c
+      name: 'FlashSystem: Volume write IOPS (5 min peak)'
+      type: DEPENDENT
+      key: fs.perf[vdisk_w_io,peak]
+      delay: '0'
+      value_type: FLOAT
+      units: '!iops'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.perf.system.vdisk_w_io.peak
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: fs.status.get
+      tags:
+      - tag: component
+        value: performance
+    - uuid: 461609617fcf5c20b81ddc899a5d5993
+      name: 'FlashSystem: Volume throughput'
+      type: DEPENDENT
+      key: fs.perf[vdisk_mb,cur]
+      delay: '0'
+      value_type: FLOAT
+      units: Bps
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.perf.system.vdisk_mb.cur
+        error_handler: DISCARD_VALUE
+      - type: MULTIPLIER
+        parameters:
+        - '1048576'
+      master_item:
+        key: fs.status.get
+      tags:
+      - tag: component
+        value: performance
+    - uuid: 20a9f1275e82547aaa2311cc71c460be
+      name: 'FlashSystem: Volume throughput (5 min peak)'
+      type: DEPENDENT
+      key: fs.perf[vdisk_mb,peak]
+      delay: '0'
+      value_type: FLOAT
+      units: Bps
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.perf.system.vdisk_mb.peak
+        error_handler: DISCARD_VALUE
+      - type: MULTIPLIER
+        parameters:
+        - '1048576'
+      master_item:
+        key: fs.status.get
+      tags:
+      - tag: component
+        value: performance
+    - uuid: d893c19b56135280b748ff27c782f8fa
+      name: 'FlashSystem: Volume read throughput'
+      type: DEPENDENT
+      key: fs.perf[vdisk_r_mb,cur]
+      delay: '0'
+      value_type: FLOAT
+      units: Bps
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.perf.system.vdisk_r_mb.cur
+        error_handler: DISCARD_VALUE
+      - type: MULTIPLIER
+        parameters:
+        - '1048576'
+      master_item:
+        key: fs.status.get
+      tags:
+      - tag: component
+        value: performance
+    - uuid: 08e55b1930df5df3b2ecd3839028cae8
+      name: 'FlashSystem: Volume read throughput (5 min peak)'
+      type: DEPENDENT
+      key: fs.perf[vdisk_r_mb,peak]
+      delay: '0'
+      value_type: FLOAT
+      units: Bps
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.perf.system.vdisk_r_mb.peak
+        error_handler: DISCARD_VALUE
+      - type: MULTIPLIER
+        parameters:
+        - '1048576'
+      master_item:
+        key: fs.status.get
+      tags:
+      - tag: component
+        value: performance
+    - uuid: 5be15781053d50b4b4a08a4f236de073
+      name: 'FlashSystem: Volume write throughput'
+      type: DEPENDENT
+      key: fs.perf[vdisk_w_mb,cur]
+      delay: '0'
+      value_type: FLOAT
+      units: Bps
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.perf.system.vdisk_w_mb.cur
+        error_handler: DISCARD_VALUE
+      - type: MULTIPLIER
+        parameters:
+        - '1048576'
+      master_item:
+        key: fs.status.get
+      tags:
+      - tag: component
+        value: performance
+    - uuid: 4fd837a655d95f478fe2c15135f3a26d
+      name: 'FlashSystem: Volume write throughput (5 min peak)'
+      type: DEPENDENT
+      key: fs.perf[vdisk_w_mb,peak]
+      delay: '0'
+      value_type: FLOAT
+      units: Bps
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.perf.system.vdisk_w_mb.peak
+        error_handler: DISCARD_VALUE
+      - type: MULTIPLIER
+        parameters:
+        - '1048576'
+      master_item:
+        key: fs.status.get
+      tags:
+      - tag: component
+        value: performance
+    - uuid: 70ecffcf9b1e5fc3a5f1c13006a01dc7
+      name: 'FlashSystem: Volume latency'
+      type: DEPENDENT
+      key: fs.perf[vdisk_ms,cur]
+      delay: '0'
+      value_type: FLOAT
+      units: '!ms'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.perf.system.vdisk_ms.cur
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: fs.status.get
+      tags:
+      - tag: component
+        value: performance
+    - uuid: 5be469f35e50561082d92999cdff4593
+      name: 'FlashSystem: Volume latency (5 min peak)'
+      type: DEPENDENT
+      key: fs.perf[vdisk_ms,peak]
+      delay: '0'
+      value_type: FLOAT
+      units: '!ms'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.perf.system.vdisk_ms.peak
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: fs.status.get
+      tags:
+      - tag: component
+        value: performance
+    - uuid: eabaf90d704059d1aef7114451160f88
+      name: 'FlashSystem: Volume read latency'
+      type: DEPENDENT
+      key: fs.perf[vdisk_r_ms,cur]
+      delay: '0'
+      value_type: FLOAT
+      units: '!ms'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.perf.system.vdisk_r_ms.cur
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: fs.status.get
+      tags:
+      - tag: component
+        value: performance
+      triggers:
+      - uuid: 9ec4ce8d00d95cfdb54ec938b0841ac1
+        expression: avg(/IBM FlashSystem by HTTP/fs.perf[vdisk_r_ms,cur],{$FS.PERF.TIME})>{$FS.LATENCY.HIGH}
+        name: 'FlashSystem: Volume read latency is too high (over {$FS.LATENCY.HIGH} for {$FS.PERF.TIME})'
+        opdata: 'Current: {ITEM.LASTVALUE1}'
+        priority: HIGH
+        description: Average over {$FS.PERF.TIME}. Recovers below 80% of the threshold.
+        recovery_mode: RECOVERY_EXPRESSION
+        recovery_expression: avg(/IBM FlashSystem by HTTP/fs.perf[vdisk_r_ms,cur],{$FS.PERF.TIME})<{$FS.LATENCY.HIGH}*0.8
+        dependencies:
+        - name: 'FlashSystem: Status collector failed (API unavailable or login failed)'
+          expression: max(/IBM FlashSystem by HTTP/fs.api.status,#2)=0
+        - name: 'FlashSystem: No data from the status collector for {$FS.NODATA.TIME}'
+          expression: nodata(/IBM FlashSystem by HTTP/fs.api.status,{$FS.NODATA.TIME})=1
+        tags:
+        - tag: scope
+          value: performance
+      - uuid: 30244999a9355edc98a3e43c821008d0
+        expression: avg(/IBM FlashSystem by HTTP/fs.perf[vdisk_r_ms,cur],{$FS.PERF.TIME})>{$FS.LATENCY.WARN}
+        name: 'FlashSystem: Volume read latency is high (over {$FS.LATENCY.WARN} for {$FS.PERF.TIME})'
+        opdata: 'Current: {ITEM.LASTVALUE1}'
+        priority: WARNING
+        description: Average over {$FS.PERF.TIME}. Recovers below 80% of the threshold.
+        recovery_mode: RECOVERY_EXPRESSION
+        recovery_expression: avg(/IBM FlashSystem by HTTP/fs.perf[vdisk_r_ms,cur],{$FS.PERF.TIME})<{$FS.LATENCY.WARN}*0.8
+        dependencies:
+        - name: 'FlashSystem: Status collector failed (API unavailable or login failed)'
+          expression: max(/IBM FlashSystem by HTTP/fs.api.status,#2)=0
+        - name: 'FlashSystem: No data from the status collector for {$FS.NODATA.TIME}'
+          expression: nodata(/IBM FlashSystem by HTTP/fs.api.status,{$FS.NODATA.TIME})=1
+        - name: 'FlashSystem: Volume read latency is too high (over {$FS.LATENCY.HIGH} for {$FS.PERF.TIME})'
+          expression: avg(/IBM FlashSystem by HTTP/fs.perf[vdisk_r_ms,cur],{$FS.PERF.TIME})>{$FS.LATENCY.HIGH}
+        tags:
+        - tag: scope
+          value: performance
+    - uuid: d3d8de796b6257d18fc8738f6e09b195
+      name: 'FlashSystem: Volume read latency (5 min peak)'
+      type: DEPENDENT
+      key: fs.perf[vdisk_r_ms,peak]
+      delay: '0'
+      value_type: FLOAT
+      units: '!ms'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.perf.system.vdisk_r_ms.peak
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: fs.status.get
+      tags:
+      - tag: component
+        value: performance
+    - uuid: f3962012de2b56aba2f27d397731685e
+      name: 'FlashSystem: Volume write latency'
+      type: DEPENDENT
+      key: fs.perf[vdisk_w_ms,cur]
+      delay: '0'
+      value_type: FLOAT
+      units: '!ms'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.perf.system.vdisk_w_ms.cur
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: fs.status.get
+      tags:
+      - tag: component
+        value: performance
+      triggers:
+      - uuid: ecd256f2b5e854fda3908e4cedfe2b4e
+        expression: avg(/IBM FlashSystem by HTTP/fs.perf[vdisk_w_ms,cur],{$FS.PERF.TIME})>{$FS.LATENCY.HIGH}
+        name: 'FlashSystem: Volume write latency is too high (over {$FS.LATENCY.HIGH} for {$FS.PERF.TIME})'
+        opdata: 'Current: {ITEM.LASTVALUE1}'
+        priority: HIGH
+        description: Average over {$FS.PERF.TIME}. Recovers below 80% of the threshold.
+        recovery_mode: RECOVERY_EXPRESSION
+        recovery_expression: avg(/IBM FlashSystem by HTTP/fs.perf[vdisk_w_ms,cur],{$FS.PERF.TIME})<{$FS.LATENCY.HIGH}*0.8
+        dependencies:
+        - name: 'FlashSystem: Status collector failed (API unavailable or login failed)'
+          expression: max(/IBM FlashSystem by HTTP/fs.api.status,#2)=0
+        - name: 'FlashSystem: No data from the status collector for {$FS.NODATA.TIME}'
+          expression: nodata(/IBM FlashSystem by HTTP/fs.api.status,{$FS.NODATA.TIME})=1
+        tags:
+        - tag: scope
+          value: performance
+      - uuid: 78cc46da96eb57569bdad399e0f68398
+        expression: avg(/IBM FlashSystem by HTTP/fs.perf[vdisk_w_ms,cur],{$FS.PERF.TIME})>{$FS.LATENCY.WARN}
+        name: 'FlashSystem: Volume write latency is high (over {$FS.LATENCY.WARN} for {$FS.PERF.TIME})'
+        opdata: 'Current: {ITEM.LASTVALUE1}'
+        priority: WARNING
+        description: Average over {$FS.PERF.TIME}. Recovers below 80% of the threshold.
+        recovery_mode: RECOVERY_EXPRESSION
+        recovery_expression: avg(/IBM FlashSystem by HTTP/fs.perf[vdisk_w_ms,cur],{$FS.PERF.TIME})<{$FS.LATENCY.WARN}*0.8
+        dependencies:
+        - name: 'FlashSystem: Status collector failed (API unavailable or login failed)'
+          expression: max(/IBM FlashSystem by HTTP/fs.api.status,#2)=0
+        - name: 'FlashSystem: No data from the status collector for {$FS.NODATA.TIME}'
+          expression: nodata(/IBM FlashSystem by HTTP/fs.api.status,{$FS.NODATA.TIME})=1
+        - name: 'FlashSystem: Volume write latency is too high (over {$FS.LATENCY.HIGH} for {$FS.PERF.TIME})'
+          expression: avg(/IBM FlashSystem by HTTP/fs.perf[vdisk_w_ms,cur],{$FS.PERF.TIME})>{$FS.LATENCY.HIGH}
+        tags:
+        - tag: scope
+          value: performance
+    - uuid: 6883911d9d745e3b9768bf13deccfe84
+      name: 'FlashSystem: Volume write latency (5 min peak)'
+      type: DEPENDENT
+      key: fs.perf[vdisk_w_ms,peak]
+      delay: '0'
+      value_type: FLOAT
+      units: '!ms'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.perf.system.vdisk_w_ms.peak
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: fs.status.get
+      tags:
+      - tag: component
+        value: performance
+    - uuid: a3663e9403c152cab96ac051c01ecaf6
+      name: 'FlashSystem: Drive read latency'
+      type: DEPENDENT
+      key: fs.perf[drive_r_ms,cur]
+      delay: '0'
+      value_type: FLOAT
+      units: '!ms'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.perf.system.drive_r_ms.cur
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: fs.status.get
+      tags:
+      - tag: component
+        value: performance
+    - uuid: b170896b97b158aaa5a17ea68c553577
+      name: 'FlashSystem: Drive read latency (5 min peak)'
+      type: DEPENDENT
+      key: fs.perf[drive_r_ms,peak]
+      delay: '0'
+      value_type: FLOAT
+      units: '!ms'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.perf.system.drive_r_ms.peak
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: fs.status.get
+      tags:
+      - tag: component
+        value: performance
+    - uuid: 92756ea7973b535a98d27fc9fab0df28
+      name: 'FlashSystem: Drive write latency'
+      type: DEPENDENT
+      key: fs.perf[drive_w_ms,cur]
+      delay: '0'
+      value_type: FLOAT
+      units: '!ms'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.perf.system.drive_w_ms.cur
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: fs.status.get
+      tags:
+      - tag: component
+        value: performance
+    - uuid: 62aa2ced70235ae4bbb0e56ce7d9c235
+      name: 'FlashSystem: Drive write latency (5 min peak)'
+      type: DEPENDENT
+      key: fs.perf[drive_w_ms,peak]
+      delay: '0'
+      value_type: FLOAT
+      units: '!ms'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.perf.system.drive_w_ms.peak
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: fs.status.get
+      tags:
+      - tag: component
+        value: performance
+    - uuid: 6af79ecb7d005a7783016615a627d7c2
+      name: 'FlashSystem: Write cache fullness'
+      type: DEPENDENT
+      key: fs.perf[write_cache_pc,cur]
+      delay: '0'
+      value_type: FLOAT
+      units: '%'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.perf.system.write_cache_pc.cur
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: fs.status.get
+      tags:
+      - tag: component
+        value: performance
+      triggers:
+      - uuid: 87bc1643b4df5ca1a0e125b07affaa92
+        expression: avg(/IBM FlashSystem by HTTP/fs.perf[write_cache_pc,cur],{$FS.PERF.TIME})>{$FS.CACHE.WRITE.WARN}
+        name: 'FlashSystem: Write cache fullness is high (over {$FS.CACHE.WRITE.WARN} for {$FS.PERF.TIME})'
+        opdata: 'Current: {ITEM.LASTVALUE1}'
+        priority: WARNING
+        description: Average over {$FS.PERF.TIME}. Recovers below 80% of the threshold.
+        recovery_mode: RECOVERY_EXPRESSION
+        recovery_expression: avg(/IBM FlashSystem by HTTP/fs.perf[write_cache_pc,cur],{$FS.PERF.TIME})<{$FS.CACHE.WRITE.WARN}*0.8
+        dependencies:
+        - name: 'FlashSystem: Status collector failed (API unavailable or login failed)'
+          expression: max(/IBM FlashSystem by HTTP/fs.api.status,#2)=0
+        - name: 'FlashSystem: No data from the status collector for {$FS.NODATA.TIME}'
+          expression: nodata(/IBM FlashSystem by HTTP/fs.api.status,{$FS.NODATA.TIME})=1
+        tags:
+        - tag: scope
+          value: performance
+    - uuid: 402094e8d0fe50aebea2a2960783869b
+      name: 'FlashSystem: Write cache fullness (5 min peak)'
+      type: DEPENDENT
+      key: fs.perf[write_cache_pc,peak]
+      delay: '0'
+      value_type: FLOAT
+      units: '%'
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.perf.system.write_cache_pc.peak
+        error_handler: DISCARD_VALUE
+      master_item:
+        key: fs.status.get
+      tags:
+      - tag: component
+        value: performance
+    - uuid: 6c82365e36d15c1da08864a27eaf2ba1
+      name: 'FlashSystem: FC throughput'
+      type: DEPENDENT
+      key: fs.perf[fc_mb,cur]
+      delay: '0'
+      value_type: FLOAT
+      units: Bps
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.perf.system.fc_mb.cur
+        error_handler: DISCARD_VALUE
+      - type: MULTIPLIER
+        parameters:
+        - '1048576'
+      master_item:
+        key: fs.status.get
+      tags:
+      - tag: component
+        value: performance
+    - uuid: 3378f4c9d6e95b8eb116c11a6849ef0c
+      name: 'FlashSystem: FC throughput (5 min peak)'
+      type: DEPENDENT
+      key: fs.perf[fc_mb,peak]
+      delay: '0'
+      value_type: FLOAT
+      units: Bps
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.perf.system.fc_mb.peak
+        error_handler: DISCARD_VALUE
+      - type: MULTIPLIER
+        parameters:
+        - '1048576'
+      master_item:
+        key: fs.status.get
+      tags:
+      - tag: component
+        value: performance
+    discovery_rules:
+    - uuid: 9e43f0b4b61e509f93b6aa2689acf2ba
+      name: Node canister discovery
+      type: DEPENDENT
+      key: fs.node.discovery
+      delay: '0'
+      lifetime_type: DELETE_AFTER
+      lifetime: 7d
+      enabled_lifetime_type: DISABLE_NEVER
+      item_prototypes:
+      - uuid: c63e5f3c0d215c3bbc9808841af35e54
+        name: 'Node [{#NAME}]: Status'
+        type: DEPENDENT
+        key: fs.node.status[{#ID}]
+        delay: '0'
+        value_type: UNSIGNED
+        valuemap:
+          name: FlashSystem status
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.nodes[?(@.id == '{#ID}')].status_code.first()
+          error_handler: DISCARD_VALUE
+        master_item:
+          key: fs.status.get
+        tags:
+        - tag: component
+          value: node
+        - tag: node
+          value: '{#NAME}'
+        trigger_prototypes:
+        - uuid: ce1edec01ebc50fe8707eee1315832e4
+          expression: last(/IBM FlashSystem by HTTP/fs.node.status[{#ID}])>=2
+          name: 'FlashSystem: Node [{#NAME}] is offline or in service'
+          opdata: '{ITEM.LASTVALUE1}'
+          priority: HIGH
+          description: The node canister does not serve I/O. The system runs without node redundancy.
+          dependencies:
+          - name: 'FlashSystem: Status collector failed (API unavailable or login failed)'
+            expression: max(/IBM FlashSystem by HTTP/fs.api.status,#2)=0
+          - name: 'FlashSystem: No data from the status collector for {$FS.NODATA.TIME}'
+            expression: nodata(/IBM FlashSystem by HTTP/fs.api.status,{$FS.NODATA.TIME})=1
+          tags:
+          - tag: scope
+            value: availability
+        - uuid: bff52646e9c1576487089eb804578119
+          expression: last(/IBM FlashSystem by HTTP/fs.node.status[{#ID}])=1
+          name: 'FlashSystem: Node [{#NAME}] is degraded'
+          opdata: '{ITEM.LASTVALUE1}'
+          priority: AVERAGE
+          dependencies:
+          - name: 'FlashSystem: Status collector failed (API unavailable or login failed)'
+            expression: max(/IBM FlashSystem by HTTP/fs.api.status,#2)=0
+          - name: 'FlashSystem: No data from the status collector for {$FS.NODATA.TIME}'
+            expression: nodata(/IBM FlashSystem by HTTP/fs.api.status,{$FS.NODATA.TIME})=1
+          tags:
+          - tag: scope
+            value: availability
+      - uuid: d0358c399e445d7cb848403bdbac8b7a
+        name: 'Node [{#NAME}]: Configuration node'
+        type: DEPENDENT
+        key: fs.node.config_node[{#ID}]
+        delay: '0'
+        value_type: UNSIGNED
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.nodes[?(@.id == '{#ID}')].config_node.first()
+          error_handler: DISCARD_VALUE
+        - type: DISCARD_UNCHANGED_HEARTBEAT
+          parameters:
+          - 1d
+        master_item:
+          key: fs.status.get
+        tags:
+        - tag: component
+          value: node
+        - tag: node
+          value: '{#NAME}'
+      master_item:
+        key: fs.status.get
+      lld_macro_paths:
+      - lld_macro: '{#ID}'
+        path: $.id
+      - lld_macro: '{#NAME}'
+        path: $.name
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.nodes
+        error_handler: DISCARD_VALUE
+    - uuid: 645a4d9d3b875c0ebde8a5bc721ee546
+      name: Enclosure component discovery
+      type: DEPENDENT
+      key: fs.component.discovery
+      delay: '0'
+      lifetime_type: DELETE_AFTER
+      lifetime: 7d
+      enabled_lifetime_type: DISABLE_NEVER
+      item_prototypes:
+      - uuid: bd17da6da16f574db727c838c66633f1
+        name: '{#NAME}: Status'
+        type: DEPENDENT
+        key: fs.component.status[{#KEY}]
+        delay: '0'
+        value_type: UNSIGNED
+        valuemap:
+          name: FlashSystem status
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.components[?(@.key == '{#KEY}')].status_code.first()
+          error_handler: DISCARD_VALUE
+        - type: DISCARD_UNCHANGED_HEARTBEAT
+          parameters:
+          - 1h
+        master_item:
+          key: fs.status.get
+        tags:
+        - tag: component
+          value: hardware
+        - tag: hardware
+          value: '{#TYPE}'
+        trigger_prototypes:
+        - uuid: 7dceb1062dce5c35a801ae3496af93c9
+          expression: last(/IBM FlashSystem by HTTP/fs.component.status[{#KEY}])>=1
+          name: 'FlashSystem: {#NAME} is not online'
+          opdata: '{ITEM.LASTVALUE1}'
+          priority: HIGH
+          dependencies:
+          - name: 'FlashSystem: Status collector failed (API unavailable or login failed)'
+            expression: max(/IBM FlashSystem by HTTP/fs.api.status,#2)=0
+          - name: 'FlashSystem: No data from the status collector for {$FS.NODATA.TIME}'
+            expression: nodata(/IBM FlashSystem by HTTP/fs.api.status,{$FS.NODATA.TIME})=1
+          tags:
+          - tag: scope
+            value: availability
+      - uuid: ff47cc8d223d5cb5aad3b45422c4e360
+        name: '{#NAME}: Battery end-of-life warning'
+        type: DEPENDENT
+        key: fs.component.battery_eol[{#KEY}]
+        delay: '0'
+        value_type: UNSIGNED
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.components[?(@.key == '{#KEY}')].eol_warning.first()
+          error_handler: DISCARD_VALUE
+        - type: DISCARD_UNCHANGED_HEARTBEAT
+          parameters:
+          - 1d
+        master_item:
+          key: fs.status.get
+        tags:
+        - tag: component
+          value: hardware
+        - tag: hardware
+          value: '{#TYPE}'
+        trigger_prototypes:
+        - uuid: 98b66fd5d3f658d0b15f342a0a9605fc
+          expression: last(/IBM FlashSystem by HTTP/fs.component.battery_eol[{#KEY}])=1
+          name: 'FlashSystem: {#NAME} is near end of life'
+          priority: WARNING
+          description: Plan the battery replacement.
+          dependencies:
+          - name: 'FlashSystem: Status collector failed (API unavailable or login failed)'
+            expression: max(/IBM FlashSystem by HTTP/fs.api.status,#2)=0
+          - name: 'FlashSystem: No data from the status collector for {$FS.NODATA.TIME}'
+            expression: nodata(/IBM FlashSystem by HTTP/fs.api.status,{$FS.NODATA.TIME})=1
+          tags:
+          - tag: scope
+            value: availability
+      - uuid: 28756bf97f9b537d9c99769241dd2009
+        name: '{#NAME}: Battery charge'
+        type: DEPENDENT
+        key: fs.component.battery_charge[{#KEY}]
+        delay: '0'
+        value_type: FLOAT
+        units: '%'
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.components[?(@.key == '{#KEY}')].charge_pc.first()
+          error_handler: DISCARD_VALUE
+        master_item:
+          key: fs.status.get
+        tags:
+        - tag: component
+          value: hardware
+        - tag: hardware
+          value: '{#TYPE}'
+      master_item:
+        key: fs.status.get
+      lld_macro_paths:
+      - lld_macro: '{#KEY}'
+        path: $.key
+      - lld_macro: '{#NAME}'
+        path: $.name
+      - lld_macro: '{#TYPE}'
+        path: $.type
+      overrides:
+      - name: Battery items only for batteries
+        step: '1'
+        filter:
+          conditions:
+          - macro: '{#TYPE}'
+            value: ^battery$
+            operator: NOT_MATCHES_REGEX
+            formulaid: A
+        operations:
+        - operationobject: ITEM_PROTOTYPE
+          operator: LIKE
+          value: ': Battery '
+          discover: NO_DISCOVER
+        - operationobject: TRIGGER_PROTOTYPE
+          operator: LIKE
+          value: end of life
+          discover: NO_DISCOVER
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.components
+        error_handler: DISCARD_VALUE
+    - uuid: 584dc279a1a952d2b77e65d0d25b47e6
+      name: Drive discovery
+      type: DEPENDENT
+      key: fs.drive.discovery
+      delay: '0'
+      lifetime_type: DELETE_AFTER
+      lifetime: 7d
+      enabled_lifetime_type: DISABLE_NEVER
+      item_prototypes:
+      - uuid: bddcc41b178250b791bcf3fb3506d46e
+        name: '{#NAME}: Status'
+        type: DEPENDENT
+        key: fs.drive.status[{#ID}]
+        delay: '0'
+        value_type: UNSIGNED
+        valuemap:
+          name: FlashSystem status
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.drives[?(@.id == '{#ID}')].status_code.first()
+          error_handler: DISCARD_VALUE
+        - type: DISCARD_UNCHANGED_HEARTBEAT
+          parameters:
+          - 1h
+        master_item:
+          key: fs.status.get
+        tags:
+        - tag: component
+          value: drive
+        trigger_prototypes:
+        - uuid: b0f51a31a87a5eff8b8dad27cfd62cf8
+          expression: last(/IBM FlashSystem by HTTP/fs.drive.status[{#ID}])=1
+          name: 'FlashSystem: {#NAME} is degraded'
+          priority: AVERAGE
+          dependencies:
+          - name: 'FlashSystem: Status collector failed (API unavailable or login failed)'
+            expression: max(/IBM FlashSystem by HTTP/fs.api.status,#2)=0
+          - name: 'FlashSystem: No data from the status collector for {$FS.NODATA.TIME}'
+            expression: nodata(/IBM FlashSystem by HTTP/fs.api.status,{$FS.NODATA.TIME})=1
+          - name: 'FlashSystem: {#NAME} failed or is offline'
+            expression: last(/IBM FlashSystem by HTTP/fs.drive.failed[{#ID}])=1 or last(/IBM FlashSystem by HTTP/fs.drive.status[{#ID}])>=2
+          tags:
+          - tag: scope
+            value: availability
+      - uuid: 0246594a697653e6aeed6b563f3898f0
+        name: '{#NAME}: Failed'
+        type: DEPENDENT
+        key: fs.drive.failed[{#ID}]
+        delay: '0'
+        value_type: UNSIGNED
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.drives[?(@.id == '{#ID}')].failed.first()
+          error_handler: DISCARD_VALUE
+        - type: DISCARD_UNCHANGED_HEARTBEAT
+          parameters:
+          - 1h
+        master_item:
+          key: fs.status.get
+        tags:
+        - tag: component
+          value: drive
+      - uuid: f5611ea376f455099d428c7b8cbdeb4d
+        name: '{#NAME}: Use'
+        type: DEPENDENT
+        key: fs.drive.use[{#ID}]
+        delay: '0'
+        value_type: CHAR
+        trends: '0'
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.drives[?(@.id == '{#ID}')].use.first()
+          error_handler: DISCARD_VALUE
+        - type: DISCARD_UNCHANGED_HEARTBEAT
+          parameters:
+          - 1d
+        master_item:
+          key: fs.status.get
+        tags:
+        - tag: component
+          value: drive
+      trigger_prototypes:
+      - uuid: 6cbbff28376e52a4b7353d1089751ac0
+        expression: last(/IBM FlashSystem by HTTP/fs.drive.failed[{#ID}])=1 or last(/IBM FlashSystem by HTTP/fs.drive.status[{#ID}])>=2
+        name: 'FlashSystem: {#NAME} failed or is offline'
+        priority: HIGH
+        description: Replace the drive. Check the array rebuild status.
+        dependencies:
+        - name: 'FlashSystem: Status collector failed (API unavailable or login failed)'
+          expression: max(/IBM FlashSystem by HTTP/fs.api.status,#2)=0
+        - name: 'FlashSystem: No data from the status collector for {$FS.NODATA.TIME}'
+          expression: nodata(/IBM FlashSystem by HTTP/fs.api.status,{$FS.NODATA.TIME})=1
+        tags:
+        - tag: scope
+          value: availability
+      master_item:
+        key: fs.status.get
+      lld_macro_paths:
+      - lld_macro: '{#ID}'
+        path: $.id
+      - lld_macro: '{#NAME}'
+        path: $.name
+      - lld_macro: '{#TECH}'
+        path: $.tech
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.drives
+        error_handler: DISCARD_VALUE
+    - uuid: 43f06be6ec7a52c989ddb5fd32b50085
+      name: Array discovery
+      type: DEPENDENT
+      key: fs.array.discovery
+      delay: '0'
+      lifetime_type: DELETE_AFTER
+      lifetime: 7d
+      enabled_lifetime_type: DISABLE_NEVER
+      item_prototypes:
+      - uuid: 0aee87e41d0a5afcb3bad49eb954df4e
+        name: 'Array [{#NAME}]: Status'
+        type: DEPENDENT
+        key: fs.array.status[{#ID}]
+        delay: '0'
+        value_type: UNSIGNED
+        valuemap:
+          name: FlashSystem status
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.arrays[?(@.id == '{#ID}')].status_code.first()
+          error_handler: DISCARD_VALUE
+        - type: DISCARD_UNCHANGED_HEARTBEAT
+          parameters:
+          - 1h
+        master_item:
+          key: fs.status.get
+        tags:
+        - tag: component
+          value: array
+      - uuid: 116f9b27133a5428b82826f52bd16f5b
+        name: 'Array [{#NAME}]: RAID status'
+        type: DEPENDENT
+        key: fs.array.raid_status[{#ID}]
+        delay: '0'
+        value_type: UNSIGNED
+        valuemap:
+          name: FlashSystem status
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.arrays[?(@.id == '{#ID}')].raid_status_code.first()
+          error_handler: DISCARD_VALUE
+        - type: DISCARD_UNCHANGED_HEARTBEAT
+          parameters:
+          - 1h
+        master_item:
+          key: fs.status.get
+        tags:
+        - tag: component
+          value: array
+      - uuid: 28ec9080c33f506b807aba87fce94988
+        name: 'Array [{#NAME}]: Redundancy'
+        type: DEPENDENT
+        key: fs.array.redundancy[{#ID}]
+        delay: '0'
+        value_type: UNSIGNED
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.arrays[?(@.id == '{#ID}')].redundancy.first()
+          error_handler: DISCARD_VALUE
+        - type: DISCARD_UNCHANGED_HEARTBEAT
+          parameters:
+          - 1d
+        master_item:
+          key: fs.status.get
+        tags:
+        - tag: component
+          value: array
+      - uuid: 3e5677b8ecb6582bbd0ae61a7eb36847
+        name: 'Array [{#NAME}]: Spare protection OK'
+        type: DEPENDENT
+        key: fs.array.spare_ok[{#ID}]
+        delay: '0'
+        value_type: UNSIGNED
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.arrays[?(@.id == '{#ID}')].spare_ok.first()
+          error_handler: DISCARD_VALUE
+        - type: DISCARD_UNCHANGED_HEARTBEAT
+          parameters:
+          - 1h
+        master_item:
+          key: fs.status.get
+        tags:
+        - tag: component
+          value: array
+        trigger_prototypes:
+        - uuid: 0c752b7cb9ea52369ce002c095423416
+          expression: last(/IBM FlashSystem by HTTP/fs.array.spare_ok[{#ID}])=0
+          name: 'FlashSystem: Array [{#NAME}] has no spare protection'
+          priority: AVERAGE
+          description: Spare drives or rebuild areas are below the goal.
+          dependencies:
+          - name: 'FlashSystem: Status collector failed (API unavailable or login failed)'
+            expression: max(/IBM FlashSystem by HTTP/fs.api.status,#2)=0
+          - name: 'FlashSystem: No data from the status collector for {$FS.NODATA.TIME}'
+            expression: nodata(/IBM FlashSystem by HTTP/fs.api.status,{$FS.NODATA.TIME})=1
+          tags:
+          - tag: scope
+            value: availability
+      trigger_prototypes:
+      - uuid: 432190f5c5565bb1b71bee2051c35c06
+        expression: last(/IBM FlashSystem by HTTP/fs.array.raid_status[{#ID}])>=1 or last(/IBM FlashSystem by HTTP/fs.array.status[{#ID}])>=1
+        name: 'FlashSystem: Array [{#NAME}] is degraded or rebuilding'
+        priority: HIGH
+        description: The array has lost redundancy or is rebuilding. Another drive failure may cause data loss.
+        dependencies:
+        - name: 'FlashSystem: Status collector failed (API unavailable or login failed)'
+          expression: max(/IBM FlashSystem by HTTP/fs.api.status,#2)=0
+        - name: 'FlashSystem: No data from the status collector for {$FS.NODATA.TIME}'
+          expression: nodata(/IBM FlashSystem by HTTP/fs.api.status,{$FS.NODATA.TIME})=1
+        tags:
+        - tag: scope
+          value: availability
+      master_item:
+        key: fs.status.get
+      lld_macro_paths:
+      - lld_macro: '{#ID}'
+        path: $.id
+      - lld_macro: '{#NAME}'
+        path: $.name
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.arrays
+        error_handler: DISCARD_VALUE
+    - uuid: 3c83a615ee2955b29879dfdf29514cdd
+      name: Port discovery
+      type: DEPENDENT
+      key: fs.port.discovery
+      delay: '0'
+      filter:
+        evaltype: AND
+        conditions:
+        - macro: '{#UP}'
+          value: ^1$
+          formulaid: A
+        - macro: '{#NAME}'
+          value: '{$FS.LLD.PORT.NAME.NOT_MATCHES}'
+          operator: NOT_MATCHES_REGEX
+          formulaid: B
+      lifetime_type: DELETE_AFTER
+      lifetime: 7d
+      enabled_lifetime_type: DISABLE_NEVER
+      description: Discovers FC and Ethernet ports that are up. A port that goes down stays monitored for 7 days.
+      item_prototypes:
+      - uuid: 289800b043bc565ab7d204c47ded7604
+        name: '{#NAME}: Link up'
+        type: DEPENDENT
+        key: fs.port.up[{#KEY}]
+        delay: '0'
+        value_type: UNSIGNED
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.ports[?(@.key == '{#KEY}')].up.first()
+          error_handler: DISCARD_VALUE
+        master_item:
+          key: fs.status.get
+        tags:
+        - tag: component
+          value: port
+        - tag: port
+          value: '{#TYPE}'
+        trigger_prototypes:
+        - uuid: 8f678c363125527da28a58d85a84f50c
+          expression: max(/IBM FlashSystem by HTTP/fs.port.up[{#KEY}],5m)=0
+          name: 'FlashSystem: {#NAME} is down'
+          priority: AVERAGE
+          description: The port was active when discovered and is now down.
+          dependencies:
+          - name: 'FlashSystem: Status collector failed (API unavailable or login failed)'
+            expression: max(/IBM FlashSystem by HTTP/fs.api.status,#2)=0
+          - name: 'FlashSystem: No data from the status collector for {$FS.NODATA.TIME}'
+            expression: nodata(/IBM FlashSystem by HTTP/fs.api.status,{$FS.NODATA.TIME})=1
+          tags:
+          - tag: scope
+            value: availability
+      - uuid: 13b0e073d6b05c9089f69b8044872cd2
+        name: '{#NAME}: Speed'
+        type: DEPENDENT
+        key: fs.port.speed[{#KEY}]
+        delay: '0'
+        value_type: CHAR
+        trends: '0'
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.ports[?(@.key == '{#KEY}')].speed.first()
+          error_handler: DISCARD_VALUE
+        - type: DISCARD_UNCHANGED_HEARTBEAT
+          parameters:
+          - 1d
+        master_item:
+          key: fs.status.get
+        tags:
+        - tag: component
+          value: port
+        - tag: port
+          value: '{#TYPE}'
+      master_item:
+        key: fs.status.get
+      lld_macro_paths:
+      - lld_macro: '{#KEY}'
+        path: $.key
+      - lld_macro: '{#NAME}'
+        path: $.name
+      - lld_macro: '{#TYPE}'
+        path: $.type
+      - lld_macro: '{#UP}'
+        path: $.up
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.ports
+        error_handler: DISCARD_VALUE
+    - uuid: 7fa5815c08a35830a8b7ce2a02b3f4ef
+      name: Event log alert discovery
+      type: DEPENDENT
+      key: fs.event.discovery
+      delay: '0'
+      filter:
+        evaltype: AND
+        conditions:
+        - macro: '{#ERRCODE}'
+          value: '{$FS.EVENT.ERRCODE.NOT_MATCHES}'
+          operator: NOT_MATCHES_REGEX
+          formulaid: A
+      lifetime_type: DELETE_IMMEDIATELY
+      description: One entity per unfixed alert. Fixed alerts disappear immediately.
+      item_prototypes:
+      - uuid: ea28e1b4d87a503eb51568eb133c26d5
+        name: 'Event {#SEQ}: Unfixed'
+        type: DEPENDENT
+        key: fs.event.present[{#SEQ}]
+        delay: '0'
+        value_type: UNSIGNED
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.events
+          error_handler: DISCARD_VALUE
+        - type: JSONPATH
+          parameters:
+          - $[?(@.seq == '{#SEQ}')].length()
+          error_handler: CUSTOM_VALUE
+          error_handler_params: '0'
+        master_item:
+          key: fs.status.get
+        tags:
+        - tag: component
+          value: events
+        trigger_prototypes:
+        - uuid: 63199eb861315299a0a082c98f785cea
+          expression: last(/IBM FlashSystem by HTTP/fs.event.present[{#SEQ}])=1
+          name: 'FlashSystem: Event log alert [{#OBJECT}]: {#TEXT}'
+          opdata: 'Error code: {#ERRCODE}'
+          priority: HIGH
+          description: Unfixed alert in the event log (sequence {#SEQ}, error code {#ERRCODE}). The problem closes when the alert is marked as fixed on the array.
+          manual_close: 'YES'
+          dependencies:
+          - name: 'FlashSystem: Status collector failed (API unavailable or login failed)'
+            expression: max(/IBM FlashSystem by HTTP/fs.api.status,#2)=0
+          - name: 'FlashSystem: No data from the status collector for {$FS.NODATA.TIME}'
+            expression: nodata(/IBM FlashSystem by HTTP/fs.api.status,{$FS.NODATA.TIME})=1
+          tags:
+          - tag: scope
+            value: availability
+          - tag: error_code
+            value: '{#ERRCODE}'
+      master_item:
+        key: fs.status.get
+      lld_macro_paths:
+      - lld_macro: '{#SEQ}'
+        path: $.seq
+      - lld_macro: '{#ERRCODE}'
+        path: $.error_code
+      - lld_macro: '{#TYPE}'
+        path: $.type
+      - lld_macro: '{#TEXT}'
+        path: $.text
+      - lld_macro: '{#OBJECT}'
+        path: $.object
+      overrides:
+      - name: Warnings (alerts without error code)
+        step: '1'
+        filter:
+          conditions:
+          - macro: '{#TYPE}'
+            value: ^warning$
+            formulaid: A
+        operations:
+        - operationobject: TRIGGER_PROTOTYPE
+          operator: LIKE
+          value: Event log alert
+          severity: WARNING
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.events
+        error_handler: DISCARD_VALUE
+    - uuid: ce58b2e5102a5575b9bd45f334ed35f9
+      name: Pool discovery
+      type: DEPENDENT
+      key: fs.pool.discovery
+      delay: '0'
+      filter:
+        evaltype: AND
+        conditions:
+        - macro: '{#NAME}'
+          value: '{$FS.LLD.POOL.NAME.MATCHES}'
+          formulaid: A
+        - macro: '{#NAME}'
+          value: '{$FS.LLD.POOL.NAME.NOT_MATCHES}'
+          operator: NOT_MATCHES_REGEX
+          formulaid: B
+      lifetime_type: DELETE_AFTER
+      lifetime: 7d
+      enabled_lifetime_type: DISABLE_NEVER
+      item_prototypes:
+      - uuid: 3aceea2351245926b7acd3614b041db7
+        name: 'Pool [{#NAME}]: Status'
+        type: DEPENDENT
+        key: fs.pool.status[{#ID}]
+        delay: '0'
+        value_type: UNSIGNED
+        valuemap:
+          name: FlashSystem status
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.pools[?(@.id == '{#ID}')].status_code.first()
+          error_handler: DISCARD_VALUE
+        - type: DISCARD_UNCHANGED_HEARTBEAT
+          parameters:
+          - 1h
+        master_item:
+          key: fs.status.get
+        tags:
+        - tag: component
+          value: pool
+        - tag: pool
+          value: '{#NAME}'
+        trigger_prototypes:
+        - uuid: d49878bcecdb54c8a7848bcf4bb189da
+          expression: last(/IBM FlashSystem by HTTP/fs.pool.status[{#ID}])>=1
+          name: 'FlashSystem: Pool [{#NAME}] is not online'
+          opdata: '{ITEM.LASTVALUE1}'
+          priority: HIGH
+          dependencies:
+          - name: 'FlashSystem: Status collector failed (API unavailable or login failed)'
+            expression: max(/IBM FlashSystem by HTTP/fs.api.status,#2)=0
+          - name: 'FlashSystem: No data from the status collector for {$FS.NODATA.TIME}'
+            expression: nodata(/IBM FlashSystem by HTTP/fs.api.status,{$FS.NODATA.TIME})=1
+          tags:
+          - tag: scope
+            value: availability
+      - uuid: 4d78e7414ecb59de856cbac9f4e9c82d
+        name: 'Pool [{#NAME}]: Capacity (logical)'
+        type: DEPENDENT
+        key: fs.pool.cap[{#ID}]
+        delay: '0'
+        value_type: FLOAT
+        units: B
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.pools[?(@.id == '{#ID}')].cap.first()
+          error_handler: DISCARD_VALUE
+        master_item:
+          key: fs.status.get
+        tags:
+        - tag: component
+          value: pool
+        - tag: pool
+          value: '{#NAME}'
+      - uuid: ef2a66ae484551b99becdf5504561891
+        name: 'Pool [{#NAME}]: Used (logical)'
+        type: DEPENDENT
+        key: fs.pool.used[{#ID}]
+        delay: '0'
+        value_type: FLOAT
+        units: B
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.pools[?(@.id == '{#ID}')].used.first()
+          error_handler: DISCARD_VALUE
+        master_item:
+          key: fs.status.get
+        tags:
+        - tag: component
+          value: pool
+        - tag: pool
+          value: '{#NAME}'
+      - uuid: 0f288bf2c5c45b1e9811658234c2dae5
+        name: 'Pool [{#NAME}]: Used, % (logical)'
+        type: DEPENDENT
+        key: fs.pool.pused[{#ID}]
+        delay: '0'
+        value_type: FLOAT
+        units: '%'
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.pools[?(@.id == '{#ID}')].pused.first()
+          error_handler: DISCARD_VALUE
+        master_item:
+          key: fs.status.get
+        tags:
+        - tag: component
+          value: pool
+        - tag: pool
+          value: '{#NAME}'
+      - uuid: 00fdedb2093954959aa6398d99114fbd
+        name: 'Pool [{#NAME}]: Physical capacity'
+        type: DEPENDENT
+        key: fs.pool.phys_cap[{#ID}]
+        delay: '0'
+        value_type: FLOAT
+        units: B
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.pools[?(@.id == '{#ID}')].phys_cap.first()
+          error_handler: DISCARD_VALUE
+        - type: VALIDATE_RANGE
+          parameters: &id001
+          - '0'
+          - ''
+          error_handler: DISCARD_VALUE
+        master_item:
+          key: fs.status.get
+        tags:
+        - tag: component
+          value: pool
+        - tag: pool
+          value: '{#NAME}'
+      - uuid: 858f4b5aedde56ff84a21c36ffe2426c
+        name: 'Pool [{#NAME}]: Physical used'
+        type: DEPENDENT
+        key: fs.pool.phys_used[{#ID}]
+        delay: '0'
+        value_type: FLOAT
+        units: B
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.pools[?(@.id == '{#ID}')].phys_used.first()
+          error_handler: DISCARD_VALUE
+        - type: VALIDATE_RANGE
+          parameters: *id001
+          error_handler: DISCARD_VALUE
+        master_item:
+          key: fs.status.get
+        tags:
+        - tag: component
+          value: pool
+        - tag: pool
+          value: '{#NAME}'
+      - uuid: 816f243c43c85d4fb7eba52bb52eba57
+        name: 'Pool [{#NAME}]: Physical used, %'
+        type: DEPENDENT
+        key: fs.pool.phys_pused[{#ID}]
+        delay: '0'
+        value_type: FLOAT
+        units: '%'
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.pools[?(@.id == '{#ID}')].phys_pused.first()
+          error_handler: DISCARD_VALUE
+        - type: VALIDATE_RANGE
+          parameters: *id001
+          error_handler: DISCARD_VALUE
+        master_item:
+          key: fs.status.get
+        tags:
+        - tag: component
+          value: pool
+        - tag: pool
+          value: '{#NAME}'
+      - uuid: 94efea1825355a2eb062cdae26b9eb68
+        name: 'Pool [{#NAME}]: Used, higher of logical and physical'
+        type: DEPENDENT
+        key: fs.pool.pused_max[{#ID}]
+        delay: '0'
+        value_type: FLOAT
+        units: '%'
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.pools[?(@.id == '{#ID}')].pused_max.first()
+          error_handler: DISCARD_VALUE
+        master_item:
+          key: fs.status.get
+        tags:
+        - tag: component
+          value: pool
+        - tag: pool
+          value: '{#NAME}'
+        trigger_prototypes:
+        - uuid: 15318a11e9dc5c11ba02f266d7173081
+          expression: last(/IBM FlashSystem by HTTP/fs.pool.pused_max[{#ID}])>{$FS.POOL.PUSED.HIGH:"{#NAME}"}
+          name: 'FlashSystem: Pool [{#NAME}] is over {$FS.POOL.PUSED.HIGH:"{#NAME}"}% full'
+          opdata: 'Used: {ITEM.LASTVALUE1}'
+          priority: HIGH
+          description: Higher of logical and physical usage. When physical capacity runs out, volumes go offline.
+          dependencies:
+          - name: 'FlashSystem: Status collector failed (API unavailable or login failed)'
+            expression: max(/IBM FlashSystem by HTTP/fs.api.status,#2)=0
+          - name: 'FlashSystem: No data from the status collector for {$FS.NODATA.TIME}'
+            expression: nodata(/IBM FlashSystem by HTTP/fs.api.status,{$FS.NODATA.TIME})=1
+          tags:
+          - tag: scope
+            value: capacity
+        - uuid: 1d9e73ddb6935bffab0d55a93afd0d0b
+          expression: last(/IBM FlashSystem by HTTP/fs.pool.pused_max[{#ID}])>{$FS.POOL.PUSED.WARN:"{#NAME}"}
+          name: 'FlashSystem: Pool [{#NAME}] is over {$FS.POOL.PUSED.WARN:"{#NAME}"}% full'
+          opdata: 'Used: {ITEM.LASTVALUE1}'
+          priority: WARNING
+          dependencies:
+          - name: 'FlashSystem: Status collector failed (API unavailable or login failed)'
+            expression: max(/IBM FlashSystem by HTTP/fs.api.status,#2)=0
+          - name: 'FlashSystem: No data from the status collector for {$FS.NODATA.TIME}'
+            expression: nodata(/IBM FlashSystem by HTTP/fs.api.status,{$FS.NODATA.TIME})=1
+          - name: 'FlashSystem: Pool [{#NAME}] is over {$FS.POOL.PUSED.HIGH:"{#NAME}"}% full'
+            expression: last(/IBM FlashSystem by HTTP/fs.pool.pused_max[{#ID}])>{$FS.POOL.PUSED.HIGH:"{#NAME}"}
+          tags:
+          - tag: scope
+            value: capacity
+        - uuid: 74a4f6d4f3b6584aac48a7aa613b0ea7
+          expression: timeleft(/IBM FlashSystem by HTTP/fs.pool.pused_max[{#ID}],7d,100)<{$FS.POOL.TIMELEFT}
+          name: 'FlashSystem: Pool [{#NAME}] will be full in less than {$FS.POOL.TIMELEFT}'
+          priority: WARNING
+          description: Forecast from the usage trend of the last 7 days.
+          dependencies:
+          - name: 'FlashSystem: Status collector failed (API unavailable or login failed)'
+            expression: max(/IBM FlashSystem by HTTP/fs.api.status,#2)=0
+          - name: 'FlashSystem: No data from the status collector for {$FS.NODATA.TIME}'
+            expression: nodata(/IBM FlashSystem by HTTP/fs.api.status,{$FS.NODATA.TIME})=1
+          - name: 'FlashSystem: Pool [{#NAME}] is over {$FS.POOL.PUSED.HIGH:"{#NAME}"}% full'
+            expression: last(/IBM FlashSystem by HTTP/fs.pool.pused_max[{#ID}])>{$FS.POOL.PUSED.HIGH:"{#NAME}"}
+          tags:
+          - tag: scope
+            value: capacity
+      - uuid: 624bda2dc5e45c64804c29d0f400d3c5
+        name: 'Pool [{#NAME}]: Data reduction ratio'
+        type: DEPENDENT
+        key: fs.pool.compression_ratio[{#ID}]
+        delay: '0'
+        value_type: FLOAT
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.pools[?(@.id == '{#ID}')].compression_ratio.first()
+          error_handler: DISCARD_VALUE
+        - type: VALIDATE_RANGE
+          parameters: *id001
+          error_handler: DISCARD_VALUE
+        master_item:
+          key: fs.status.get
+        tags:
+        - tag: component
+          value: pool
+        - tag: pool
+          value: '{#NAME}'
+      - uuid: 16cc7e5c4f785483a1005c00079f0e8e
+        name: 'Pool [{#NAME}]: Overallocation'
+        type: DEPENDENT
+        key: fs.pool.overalloc[{#ID}]
+        delay: '0'
+        value_type: FLOAT
+        units: '%'
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.pools[?(@.id == '{#ID}')].overalloc.first()
+          error_handler: DISCARD_VALUE
+        - type: VALIDATE_RANGE
+          parameters: *id001
+          error_handler: DISCARD_VALUE
+        master_item:
+          key: fs.status.get
+        tags:
+        - tag: component
+          value: pool
+        - tag: pool
+          value: '{#NAME}'
+      master_item:
+        key: fs.status.get
+      lld_macro_paths:
+      - lld_macro: '{#ID}'
+        path: $.id
+      - lld_macro: '{#NAME}'
+        path: $.name
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.pools
+        error_handler: DISCARD_VALUE
+      graph_prototypes:
+      - uuid: 634d4891af8f5ebfa78b22f94de3b042
+        name: 'FlashSystem: Pool [{#NAME}]: Usage'
+        graph_items:
+        - color: 1A7C11
+          item:
+            host: IBM FlashSystem by HTTP
+            key: fs.pool.pused[{#ID}]
+        - sortorder: '1'
+          color: F63100
+          item:
+            host: IBM FlashSystem by HTTP
+            key: fs.pool.phys_pused[{#ID}]
+        - sortorder: '2'
+          color: 2774A4
+          item:
+            host: IBM FlashSystem by HTTP
+            key: fs.pool.pused_max[{#ID}]
+    - uuid: e87b772f0994548aaf55500a5d02bf46
+      name: MDisk discovery
+      type: DEPENDENT
+      key: fs.mdisk.discovery
+      delay: '0'
+      lifetime_type: DELETE_AFTER
+      lifetime: 7d
+      enabled_lifetime_type: DISABLE_NEVER
+      item_prototypes:
+      - uuid: fc89430768bb5036b96966675382f61e
+        name: 'MDisk [{#NAME}]: Status'
+        type: DEPENDENT
+        key: fs.mdisk.status[{#ID}]
+        delay: '0'
+        value_type: UNSIGNED
+        valuemap:
+          name: FlashSystem status
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.mdisks[?(@.id == '{#ID}')].status_code.first()
+          error_handler: DISCARD_VALUE
+        - type: DISCARD_UNCHANGED_HEARTBEAT
+          parameters:
+          - 1h
+        master_item:
+          key: fs.status.get
+        tags:
+        - tag: component
+          value: mdisk
+        trigger_prototypes:
+        - uuid: d33a417b36d0577aa2585130ba57fa68
+          expression: last(/IBM FlashSystem by HTTP/fs.mdisk.status[{#ID}])>=2
+          name: 'FlashSystem: MDisk [{#NAME}] is offline'
+          opdata: '{ITEM.LASTVALUE1}'
+          priority: HIGH
+          dependencies:
+          - name: 'FlashSystem: Status collector failed (API unavailable or login failed)'
+            expression: max(/IBM FlashSystem by HTTP/fs.api.status,#2)=0
+          - name: 'FlashSystem: No data from the status collector for {$FS.NODATA.TIME}'
+            expression: nodata(/IBM FlashSystem by HTTP/fs.api.status,{$FS.NODATA.TIME})=1
+          tags:
+          - tag: scope
+            value: availability
+        - uuid: 4872ab8666f55729847141a79baf4497
+          expression: last(/IBM FlashSystem by HTTP/fs.mdisk.status[{#ID}])=1
+          name: 'FlashSystem: MDisk [{#NAME}] is degraded'
+          opdata: '{ITEM.LASTVALUE1}'
+          priority: AVERAGE
+          dependencies:
+          - name: 'FlashSystem: Status collector failed (API unavailable or login failed)'
+            expression: max(/IBM FlashSystem by HTTP/fs.api.status,#2)=0
+          - name: 'FlashSystem: No data from the status collector for {$FS.NODATA.TIME}'
+            expression: nodata(/IBM FlashSystem by HTTP/fs.api.status,{$FS.NODATA.TIME})=1
+          tags:
+          - tag: scope
+            value: availability
+      master_item:
+        key: fs.status.get
+      lld_macro_paths:
+      - lld_macro: '{#ID}'
+        path: $.id
+      - lld_macro: '{#NAME}'
+        path: $.name
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.mdisks
+        error_handler: DISCARD_VALUE
+    - uuid: fd5bc37fff0d5b3fb5154ebc11ccc64c
+      name: Node performance discovery
+      type: DEPENDENT
+      key: fs.perf.node.discovery
+      delay: '0'
+      lifetime_type: DELETE_AFTER
+      lifetime: 7d
+      enabled_lifetime_type: DISABLE_NEVER
+      item_prototypes:
+      - uuid: e635e4a7a2a5510f82efa486b42b5ba9
+        name: 'Node [{#NAME}]: CPU utilization'
+        type: DEPENDENT
+        key: fs.node.perf[{#ID},cpu_pc]
+        delay: '0'
+        value_type: FLOAT
+        units: '%'
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.perf.nodes[?(@.id == '{#ID}')].stats.cpu_pc.cur.first()
+          error_handler: DISCARD_VALUE
+        master_item:
+          key: fs.status.get
+        tags:
+        - tag: component
+          value: performance
+        - tag: node
+          value: '{#NAME}'
+        trigger_prototypes:
+        - uuid: 39da7f311862524c8fcf284568ed5f43
+          expression: avg(/IBM FlashSystem by HTTP/fs.node.perf[{#ID},cpu_pc],{$FS.PERF.TIME})>{$FS.CPU.HIGH}
+          name: 'FlashSystem: Node [{#NAME}]: CPU utilization is too high (over {$FS.CPU.HIGH} for {$FS.PERF.TIME})'
+          opdata: 'Current: {ITEM.LASTVALUE1}'
+          priority: HIGH
+          description: Average over {$FS.PERF.TIME}. Recovers below 80% of the threshold.
+          recovery_mode: RECOVERY_EXPRESSION
+          recovery_expression: avg(/IBM FlashSystem by HTTP/fs.node.perf[{#ID},cpu_pc],{$FS.PERF.TIME})<{$FS.CPU.HIGH}*0.8
+          dependencies:
+          - name: 'FlashSystem: Status collector failed (API unavailable or login failed)'
+            expression: max(/IBM FlashSystem by HTTP/fs.api.status,#2)=0
+          - name: 'FlashSystem: No data from the status collector for {$FS.NODATA.TIME}'
+            expression: nodata(/IBM FlashSystem by HTTP/fs.api.status,{$FS.NODATA.TIME})=1
+          tags:
+          - tag: scope
+            value: performance
+        - uuid: 96f05bb9a5e25d7daaf59c439206f599
+          expression: avg(/IBM FlashSystem by HTTP/fs.node.perf[{#ID},cpu_pc],{$FS.PERF.TIME})>{$FS.CPU.WARN}
+          name: 'FlashSystem: Node [{#NAME}]: CPU utilization is high (over {$FS.CPU.WARN} for {$FS.PERF.TIME})'
+          opdata: 'Current: {ITEM.LASTVALUE1}'
+          priority: WARNING
+          description: Average over {$FS.PERF.TIME}. Recovers below 80% of the threshold.
+          recovery_mode: RECOVERY_EXPRESSION
+          recovery_expression: avg(/IBM FlashSystem by HTTP/fs.node.perf[{#ID},cpu_pc],{$FS.PERF.TIME})<{$FS.CPU.WARN}*0.8
+          dependencies:
+          - name: 'FlashSystem: Status collector failed (API unavailable or login failed)'
+            expression: max(/IBM FlashSystem by HTTP/fs.api.status,#2)=0
+          - name: 'FlashSystem: No data from the status collector for {$FS.NODATA.TIME}'
+            expression: nodata(/IBM FlashSystem by HTTP/fs.api.status,{$FS.NODATA.TIME})=1
+          - name: 'FlashSystem: Node [{#NAME}]: CPU utilization is too high (over {$FS.CPU.HIGH} for {$FS.PERF.TIME})'
+            expression: avg(/IBM FlashSystem by HTTP/fs.node.perf[{#ID},cpu_pc],{$FS.PERF.TIME})>{$FS.CPU.HIGH}
+          tags:
+          - tag: scope
+            value: performance
+      - uuid: e22c54163d0c5250b966679f953fa7ce
+        name: 'Node [{#NAME}]: Volume IOPS'
+        type: DEPENDENT
+        key: fs.node.perf[{#ID},vdisk_io]
+        delay: '0'
+        value_type: FLOAT
+        units: '!iops'
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.perf.nodes[?(@.id == '{#ID}')].stats.vdisk_io.cur.first()
+          error_handler: DISCARD_VALUE
+        master_item:
+          key: fs.status.get
+        tags:
+        - tag: component
+          value: performance
+        - tag: node
+          value: '{#NAME}'
+      - uuid: 459be3aa83dd56cd8bddfd511d243f85
+        name: 'Node [{#NAME}]: Volume read IOPS'
+        type: DEPENDENT
+        key: fs.node.perf[{#ID},vdisk_r_io]
+        delay: '0'
+        value_type: FLOAT
+        units: '!iops'
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.perf.nodes[?(@.id == '{#ID}')].stats.vdisk_r_io.cur.first()
+          error_handler: DISCARD_VALUE
+        master_item:
+          key: fs.status.get
+        tags:
+        - tag: component
+          value: performance
+        - tag: node
+          value: '{#NAME}'
+      - uuid: 2d7142ec10465e0ab6e4b2f0717a8377
+        name: 'Node [{#NAME}]: Volume write IOPS'
+        type: DEPENDENT
+        key: fs.node.perf[{#ID},vdisk_w_io]
+        delay: '0'
+        value_type: FLOAT
+        units: '!iops'
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.perf.nodes[?(@.id == '{#ID}')].stats.vdisk_w_io.cur.first()
+          error_handler: DISCARD_VALUE
+        master_item:
+          key: fs.status.get
+        tags:
+        - tag: component
+          value: performance
+        - tag: node
+          value: '{#NAME}'
+      - uuid: e349cbeab21e522786df0ef285180d63
+        name: 'Node [{#NAME}]: Volume throughput'
+        type: DEPENDENT
+        key: fs.node.perf[{#ID},vdisk_mb]
+        delay: '0'
+        value_type: FLOAT
+        units: Bps
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.perf.nodes[?(@.id == '{#ID}')].stats.vdisk_mb.cur.first()
+          error_handler: DISCARD_VALUE
+        - type: MULTIPLIER
+          parameters:
+          - '1048576'
+        master_item:
+          key: fs.status.get
+        tags:
+        - tag: component
+          value: performance
+        - tag: node
+          value: '{#NAME}'
+      - uuid: 8f6d1bcb150f5d89b4acb68664803355
+        name: 'Node [{#NAME}]: Volume read throughput'
+        type: DEPENDENT
+        key: fs.node.perf[{#ID},vdisk_r_mb]
+        delay: '0'
+        value_type: FLOAT
+        units: Bps
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.perf.nodes[?(@.id == '{#ID}')].stats.vdisk_r_mb.cur.first()
+          error_handler: DISCARD_VALUE
+        - type: MULTIPLIER
+          parameters:
+          - '1048576'
+        master_item:
+          key: fs.status.get
+        tags:
+        - tag: component
+          value: performance
+        - tag: node
+          value: '{#NAME}'
+      - uuid: 7ab2773310ba589898e2672ecf7e39b6
+        name: 'Node [{#NAME}]: Volume write throughput'
+        type: DEPENDENT
+        key: fs.node.perf[{#ID},vdisk_w_mb]
+        delay: '0'
+        value_type: FLOAT
+        units: Bps
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.perf.nodes[?(@.id == '{#ID}')].stats.vdisk_w_mb.cur.first()
+          error_handler: DISCARD_VALUE
+        - type: MULTIPLIER
+          parameters:
+          - '1048576'
+        master_item:
+          key: fs.status.get
+        tags:
+        - tag: component
+          value: performance
+        - tag: node
+          value: '{#NAME}'
+      - uuid: d22c5de58a3550b48d9cd4fbc8e9abae
+        name: 'Node [{#NAME}]: Volume latency'
+        type: DEPENDENT
+        key: fs.node.perf[{#ID},vdisk_ms]
+        delay: '0'
+        value_type: FLOAT
+        units: '!ms'
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.perf.nodes[?(@.id == '{#ID}')].stats.vdisk_ms.cur.first()
+          error_handler: DISCARD_VALUE
+        master_item:
+          key: fs.status.get
+        tags:
+        - tag: component
+          value: performance
+        - tag: node
+          value: '{#NAME}'
+      - uuid: e2c9cf477e4c5742a7dff81d1a513699
+        name: 'Node [{#NAME}]: Volume read latency'
+        type: DEPENDENT
+        key: fs.node.perf[{#ID},vdisk_r_ms]
+        delay: '0'
+        value_type: FLOAT
+        units: '!ms'
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.perf.nodes[?(@.id == '{#ID}')].stats.vdisk_r_ms.cur.first()
+          error_handler: DISCARD_VALUE
+        master_item:
+          key: fs.status.get
+        tags:
+        - tag: component
+          value: performance
+        - tag: node
+          value: '{#NAME}'
+        trigger_prototypes:
+        - uuid: 9faff46e203e5190b50bd6b1cce1c934
+          expression: avg(/IBM FlashSystem by HTTP/fs.node.perf[{#ID},vdisk_r_ms],{$FS.PERF.TIME})>{$FS.LATENCY.HIGH}
+          name: 'FlashSystem: Node [{#NAME}]: Volume read latency is too high (over {$FS.LATENCY.HIGH} for {$FS.PERF.TIME})'
+          opdata: 'Current: {ITEM.LASTVALUE1}'
+          priority: HIGH
+          description: Average over {$FS.PERF.TIME}. Recovers below 80% of the threshold.
+          recovery_mode: RECOVERY_EXPRESSION
+          recovery_expression: avg(/IBM FlashSystem by HTTP/fs.node.perf[{#ID},vdisk_r_ms],{$FS.PERF.TIME})<{$FS.LATENCY.HIGH}*0.8
+          dependencies:
+          - name: 'FlashSystem: Status collector failed (API unavailable or login failed)'
+            expression: max(/IBM FlashSystem by HTTP/fs.api.status,#2)=0
+          - name: 'FlashSystem: No data from the status collector for {$FS.NODATA.TIME}'
+            expression: nodata(/IBM FlashSystem by HTTP/fs.api.status,{$FS.NODATA.TIME})=1
+          tags:
+          - tag: scope
+            value: performance
+        - uuid: a3125b031d235a8f9bd8d02e870cc42b
+          expression: avg(/IBM FlashSystem by HTTP/fs.node.perf[{#ID},vdisk_r_ms],{$FS.PERF.TIME})>{$FS.LATENCY.WARN}
+          name: 'FlashSystem: Node [{#NAME}]: Volume read latency is high (over {$FS.LATENCY.WARN} for {$FS.PERF.TIME})'
+          opdata: 'Current: {ITEM.LASTVALUE1}'
+          priority: WARNING
+          description: Average over {$FS.PERF.TIME}. Recovers below 80% of the threshold.
+          recovery_mode: RECOVERY_EXPRESSION
+          recovery_expression: avg(/IBM FlashSystem by HTTP/fs.node.perf[{#ID},vdisk_r_ms],{$FS.PERF.TIME})<{$FS.LATENCY.WARN}*0.8
+          dependencies:
+          - name: 'FlashSystem: Status collector failed (API unavailable or login failed)'
+            expression: max(/IBM FlashSystem by HTTP/fs.api.status,#2)=0
+          - name: 'FlashSystem: No data from the status collector for {$FS.NODATA.TIME}'
+            expression: nodata(/IBM FlashSystem by HTTP/fs.api.status,{$FS.NODATA.TIME})=1
+          - name: 'FlashSystem: Node [{#NAME}]: Volume read latency is too high (over {$FS.LATENCY.HIGH} for {$FS.PERF.TIME})'
+            expression: avg(/IBM FlashSystem by HTTP/fs.node.perf[{#ID},vdisk_r_ms],{$FS.PERF.TIME})>{$FS.LATENCY.HIGH}
+          tags:
+          - tag: scope
+            value: performance
+      - uuid: b818d6a2e7125bf589ba388194183973
+        name: 'Node [{#NAME}]: Volume write latency'
+        type: DEPENDENT
+        key: fs.node.perf[{#ID},vdisk_w_ms]
+        delay: '0'
+        value_type: FLOAT
+        units: '!ms'
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.perf.nodes[?(@.id == '{#ID}')].stats.vdisk_w_ms.cur.first()
+          error_handler: DISCARD_VALUE
+        master_item:
+          key: fs.status.get
+        tags:
+        - tag: component
+          value: performance
+        - tag: node
+          value: '{#NAME}'
+        trigger_prototypes:
+        - uuid: e7e1804f8b1b56ef8105b221fd14377d
+          expression: avg(/IBM FlashSystem by HTTP/fs.node.perf[{#ID},vdisk_w_ms],{$FS.PERF.TIME})>{$FS.LATENCY.HIGH}
+          name: 'FlashSystem: Node [{#NAME}]: Volume write latency is too high (over {$FS.LATENCY.HIGH} for {$FS.PERF.TIME})'
+          opdata: 'Current: {ITEM.LASTVALUE1}'
+          priority: HIGH
+          description: Average over {$FS.PERF.TIME}. Recovers below 80% of the threshold.
+          recovery_mode: RECOVERY_EXPRESSION
+          recovery_expression: avg(/IBM FlashSystem by HTTP/fs.node.perf[{#ID},vdisk_w_ms],{$FS.PERF.TIME})<{$FS.LATENCY.HIGH}*0.8
+          dependencies:
+          - name: 'FlashSystem: Status collector failed (API unavailable or login failed)'
+            expression: max(/IBM FlashSystem by HTTP/fs.api.status,#2)=0
+          - name: 'FlashSystem: No data from the status collector for {$FS.NODATA.TIME}'
+            expression: nodata(/IBM FlashSystem by HTTP/fs.api.status,{$FS.NODATA.TIME})=1
+          tags:
+          - tag: scope
+            value: performance
+        - uuid: 6737bb2946755ff882969045d03832aa
+          expression: avg(/IBM FlashSystem by HTTP/fs.node.perf[{#ID},vdisk_w_ms],{$FS.PERF.TIME})>{$FS.LATENCY.WARN}
+          name: 'FlashSystem: Node [{#NAME}]: Volume write latency is high (over {$FS.LATENCY.WARN} for {$FS.PERF.TIME})'
+          opdata: 'Current: {ITEM.LASTVALUE1}'
+          priority: WARNING
+          description: Average over {$FS.PERF.TIME}. Recovers below 80% of the threshold.
+          recovery_mode: RECOVERY_EXPRESSION
+          recovery_expression: avg(/IBM FlashSystem by HTTP/fs.node.perf[{#ID},vdisk_w_ms],{$FS.PERF.TIME})<{$FS.LATENCY.WARN}*0.8
+          dependencies:
+          - name: 'FlashSystem: Status collector failed (API unavailable or login failed)'
+            expression: max(/IBM FlashSystem by HTTP/fs.api.status,#2)=0
+          - name: 'FlashSystem: No data from the status collector for {$FS.NODATA.TIME}'
+            expression: nodata(/IBM FlashSystem by HTTP/fs.api.status,{$FS.NODATA.TIME})=1
+          - name: 'FlashSystem: Node [{#NAME}]: Volume write latency is too high (over {$FS.LATENCY.HIGH} for {$FS.PERF.TIME})'
+            expression: avg(/IBM FlashSystem by HTTP/fs.node.perf[{#ID},vdisk_w_ms],{$FS.PERF.TIME})>{$FS.LATENCY.HIGH}
+          tags:
+          - tag: scope
+            value: performance
+      - uuid: 62e911692b905864b8677c4f230a56c9
+        name: 'Node [{#NAME}]: Drive read latency'
+        type: DEPENDENT
+        key: fs.node.perf[{#ID},drive_r_ms]
+        delay: '0'
+        value_type: FLOAT
+        units: '!ms'
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.perf.nodes[?(@.id == '{#ID}')].stats.drive_r_ms.cur.first()
+          error_handler: DISCARD_VALUE
+        master_item:
+          key: fs.status.get
+        tags:
+        - tag: component
+          value: performance
+        - tag: node
+          value: '{#NAME}'
+      - uuid: 8f99c7097cbd5dd9b429f1e680c65d5b
+        name: 'Node [{#NAME}]: Drive write latency'
+        type: DEPENDENT
+        key: fs.node.perf[{#ID},drive_w_ms]
+        delay: '0'
+        value_type: FLOAT
+        units: '!ms'
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.perf.nodes[?(@.id == '{#ID}')].stats.drive_w_ms.cur.first()
+          error_handler: DISCARD_VALUE
+        master_item:
+          key: fs.status.get
+        tags:
+        - tag: component
+          value: performance
+        - tag: node
+          value: '{#NAME}'
+      - uuid: a795bc57ad7655468bf0e96c18e264aa
+        name: 'Node [{#NAME}]: Write cache fullness'
+        type: DEPENDENT
+        key: fs.node.perf[{#ID},write_cache_pc]
+        delay: '0'
+        value_type: FLOAT
+        units: '%'
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.perf.nodes[?(@.id == '{#ID}')].stats.write_cache_pc.cur.first()
+          error_handler: DISCARD_VALUE
+        master_item:
+          key: fs.status.get
+        tags:
+        - tag: component
+          value: performance
+        - tag: node
+          value: '{#NAME}'
+        trigger_prototypes:
+        - uuid: cefa852b6b215158873a0ad667673c37
+          expression: avg(/IBM FlashSystem by HTTP/fs.node.perf[{#ID},write_cache_pc],{$FS.PERF.TIME})>{$FS.CACHE.WRITE.WARN}
+          name: 'FlashSystem: Node [{#NAME}]: Write cache fullness is high (over {$FS.CACHE.WRITE.WARN} for {$FS.PERF.TIME})'
+          opdata: 'Current: {ITEM.LASTVALUE1}'
+          priority: WARNING
+          description: Average over {$FS.PERF.TIME}. Recovers below 80% of the threshold.
+          recovery_mode: RECOVERY_EXPRESSION
+          recovery_expression: avg(/IBM FlashSystem by HTTP/fs.node.perf[{#ID},write_cache_pc],{$FS.PERF.TIME})<{$FS.CACHE.WRITE.WARN}*0.8
+          dependencies:
+          - name: 'FlashSystem: Status collector failed (API unavailable or login failed)'
+            expression: max(/IBM FlashSystem by HTTP/fs.api.status,#2)=0
+          - name: 'FlashSystem: No data from the status collector for {$FS.NODATA.TIME}'
+            expression: nodata(/IBM FlashSystem by HTTP/fs.api.status,{$FS.NODATA.TIME})=1
+          tags:
+          - tag: scope
+            value: performance
+      - uuid: e80e057ec9645de391d4915efb9957fd
+        name: 'Node [{#NAME}]: FC throughput'
+        type: DEPENDENT
+        key: fs.node.perf[{#ID},fc_mb]
+        delay: '0'
+        value_type: FLOAT
+        units: Bps
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.perf.nodes[?(@.id == '{#ID}')].stats.fc_mb.cur.first()
+          error_handler: DISCARD_VALUE
+        - type: MULTIPLIER
+          parameters:
+          - '1048576'
+        master_item:
+          key: fs.status.get
+        tags:
+        - tag: component
+          value: performance
+        - tag: node
+          value: '{#NAME}'
+      master_item:
+        key: fs.status.get
+      lld_macro_paths:
+      - lld_macro: '{#ID}'
+        path: $.id
+      - lld_macro: '{#NAME}'
+        path: $.name
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.perf.nodes
+        error_handler: DISCARD_VALUE
+      graph_prototypes:
+      - uuid: 6a64f8164e0d59ca9f0b61fbc7553217
+        name: 'FlashSystem: Node [{#NAME}]: Volume latency'
+        graph_items:
+        - color: 1A7C11
+          item:
+            host: IBM FlashSystem by HTTP
+            key: fs.node.perf[{#ID},vdisk_r_ms]
+        - sortorder: '1'
+          color: F63100
+          item:
+            host: IBM FlashSystem by HTTP
+            key: fs.node.perf[{#ID},vdisk_w_ms]
+      - uuid: 6bbff9952a765fee92fecb8a940a25c8
+        name: 'FlashSystem: Node [{#NAME}]: CPU and write cache'
+        graph_items:
+        - color: 1A7C11
+          item:
+            host: IBM FlashSystem by HTTP
+            key: fs.node.perf[{#ID},cpu_pc]
+        - sortorder: '1'
+          color: F63100
+          item:
+            host: IBM FlashSystem by HTTP
+            key: fs.node.perf[{#ID},write_cache_pc]
+    - uuid: d8fc0c33a7fa541dac68a587b8b72916
+      name: Drive wear discovery
+      type: DEPENDENT
+      key: fs.drive.wear.discovery
+      delay: '0'
+      filter:
+        evaltype: AND
+        conditions:
+        - macro: '{#WEAR}'
+          value: ^-1$
+          operator: NOT_MATCHES_REGEX
+          formulaid: A
+      lifetime_type: DELETE_AFTER
+      lifetime: 7d
+      enabled_lifetime_type: DISABLE_NEVER
+      description: Drives that report write endurance (flash). Runs hourly.
+      item_prototypes:
+      - uuid: d5560991e64e53bbbafb3c33331ad680
+        name: '{#NAME}: Write endurance used'
+        type: DEPENDENT
+        key: fs.drive.wear[{#ID}]
+        delay: '0'
+        value_type: FLOAT
+        units: '%'
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.drives[?(@.id == '{#ID}')].wear_pc.first()
+          error_handler: DISCARD_VALUE
+        master_item:
+          key: fs.drive.get
+        tags:
+        - tag: component
+          value: drive
+        trigger_prototypes:
+        - uuid: bfa1dc6e6e9c53cbb031a3a120550811
+          expression: last(/IBM FlashSystem by HTTP/fs.drive.wear[{#ID}])>={$FS.DRIVE.WEAR.HIGH}
+          name: 'FlashSystem: {#NAME} write endurance used is over {$FS.DRIVE.WEAR.HIGH}%'
+          opdata: 'Used: {ITEM.LASTVALUE1}'
+          priority: HIGH
+          description: Replace the drive soon.
+          dependencies:
+          - name: 'FlashSystem: Status collector failed (API unavailable or login failed)'
+            expression: max(/IBM FlashSystem by HTTP/fs.api.status,#2)=0
+          - name: 'FlashSystem: No data from the status collector for {$FS.NODATA.TIME}'
+            expression: nodata(/IBM FlashSystem by HTTP/fs.api.status,{$FS.NODATA.TIME})=1
+          tags:
+          - tag: scope
+            value: availability
+        - uuid: 483928818bbc506487cf21a225f963d5
+          expression: last(/IBM FlashSystem by HTTP/fs.drive.wear[{#ID}])>={$FS.DRIVE.WEAR.WARN}
+          name: 'FlashSystem: {#NAME} write endurance used is over {$FS.DRIVE.WEAR.WARN}%'
+          opdata: 'Used: {ITEM.LASTVALUE1}'
+          priority: WARNING
+          description: Plan the drive replacement.
+          dependencies:
+          - name: 'FlashSystem: Status collector failed (API unavailable or login failed)'
+            expression: max(/IBM FlashSystem by HTTP/fs.api.status,#2)=0
+          - name: 'FlashSystem: No data from the status collector for {$FS.NODATA.TIME}'
+            expression: nodata(/IBM FlashSystem by HTTP/fs.api.status,{$FS.NODATA.TIME})=1
+          - name: 'FlashSystem: {#NAME} write endurance used is over {$FS.DRIVE.WEAR.HIGH}%'
+            expression: last(/IBM FlashSystem by HTTP/fs.drive.wear[{#ID}])>={$FS.DRIVE.WEAR.HIGH}
+          tags:
+          - tag: scope
+            value: availability
+      - uuid: e374e68f671f58179c36e28d03171dbb
+        name: '{#NAME}: Replacement date'
+        type: DEPENDENT
+        key: fs.drive.replacement_date[{#ID}]
+        delay: '0'
+        value_type: UNSIGNED
+        units: unixtime
+        preprocessing:
+        - type: JSONPATH
+          parameters:
+          - $.drives[?(@.id == '{#ID}')].replacement_date.first()
+          error_handler: DISCARD_VALUE
+        - type: DISCARD_UNCHANGED_HEARTBEAT
+          parameters:
+          - 1d
+        master_item:
+          key: fs.drive.get
+        tags:
+        - tag: component
+          value: drive
+      master_item:
+        key: fs.drive.get
+      lld_macro_paths:
+      - lld_macro: '{#ID}'
+        path: $.id
+      - lld_macro: '{#NAME}'
+        path: $.name
+      - lld_macro: '{#WEAR}'
+        path: $.wear_pc
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.drives
+        error_handler: DISCARD_VALUE
+    tags:
+    - tag: class
+      value: hardware
+    - tag: target
+      value: ibm-flashsystem
+    macros:
+    - macro: '{$FS.API.URL}'
+      value: https://fs5200.example.com:7443
+      description: Management address of the array with port 7443, without /rest.
+    - macro: '{$FS.API.USERNAME}'
+      value: ''
+      description: Storage Virtualize user with the Monitor role.
+    - macro: '{$FS.API.PASSWORD}'
+      type: SECRET_TEXT
+      description: Password of the API user.
+    - macro: '{$FS.HTTP.PROXY}'
+      value: ''
+      description: Optional HTTP proxy for the API, e.g. http://proxy:3128.
+    - macro: '{$FS.TLS.VERIFY}'
+      value: '1'
+      description: 1 - verify the array TLS certificate and host name (recommended), 0 - do not verify.
+    - macro: '{$FS.API.TIMEOUT}'
+      value: 30s
+      description: Timeout of the status collector script.
+    - macro: '{$FS.DRIVE.TIMEOUT}'
+      value: 120s
+      description: Timeout of the drive wear collector; it stops reading drive details at 80% of it.
+    - macro: '{$FS.NODATA.TIME}'
+      value: 15m
+      description: No data from the status collector for this long raises a problem.
+    - macro: '{$FS.DRIVE.NODATA.TIME}'
+      value: 3h
+      description: No data from the hourly drive wear collector for this long raises a problem.
+    - macro: '{$FS.DRIVE.WEAR.WARN}'
+      value: '80'
+      description: Drive write endurance used (%) - Warning.
+    - macro: '{$FS.DRIVE.WEAR.HIGH}'
+      value: '95'
+      description: Drive write endurance used (%) - High.
+    - macro: '{$FS.POOL.PUSED.WARN}'
+      value: '80'
+      description: 'Pool usage (%), higher of logical and physical - Warning. Context: pool name.'
+    - macro: '{$FS.POOL.PUSED.HIGH}'
+      value: '90'
+      description: 'Pool usage (%), higher of logical and physical - High. Context: pool name.'
+    - macro: '{$FS.POOL.TIMELEFT}'
+      value: 30d
+      description: Warning when the pool is forecast to be full within this time (trend of the last 7 days).
+    - macro: '{$FS.LATENCY.WARN}'
+      value: '5'
+      description: Volume read/write latency (ms), average over {$FS.PERF.TIME} - Warning.
+    - macro: '{$FS.LATENCY.HIGH}'
+      value: '20'
+      description: Volume read/write latency (ms), average over {$FS.PERF.TIME} - High.
+    - macro: '{$FS.CPU.WARN}'
+      value: '80'
+      description: CPU utilization (%), average over {$FS.PERF.TIME} - Warning.
+    - macro: '{$FS.CPU.HIGH}'
+      value: '90'
+      description: CPU utilization (%), average over {$FS.PERF.TIME} - High.
+    - macro: '{$FS.CACHE.WRITE.WARN}'
+      value: '80'
+      description: Write cache fullness (%), average over {$FS.PERF.TIME} - Warning.
+    - macro: '{$FS.PERF.TIME}'
+      value: 15m
+      description: Averaging window of the performance triggers.
+    - macro: '{$FS.EVENT.ERRCODE.NOT_MATCHES}'
+      value: CHANGE_IF_NEEDED
+      description: Regex of event error codes to ignore (e.g. old alerts nobody will fix).
+    - macro: '{$FS.LLD.POOL.NAME.MATCHES}'
+      value: .*
+      description: Discover pools whose name matches.
+    - macro: '{$FS.LLD.POOL.NAME.NOT_MATCHES}'
+      value: CHANGE_IF_NEEDED
+      description: Do not discover pools whose name matches.
+    - macro: '{$FS.LLD.PORT.NAME.NOT_MATCHES}'
+      value: CHANGE_IF_NEEDED
+      description: Do not discover ports whose name matches, e.g. "node1 FC port 4".
+    dashboards:
+    - uuid: f73fb3183ed75d8eb001ca605b78a1b5
+      name: FlashSystem overview
+      pages:
+      - widgets:
+        - type: item
+          name: System status
+          width: '24'
+          height: '3'
+          fields:
+          - type: ITEM
+            name: itemid.0
+            value:
+              host: IBM FlashSystem by HTTP
+              key: fs.system.status
+          - type: STRING
+            name: reference
+            value: FSSYS
+        - type: item
+          name: Unfixed alerts
+          x: '24'
+          width: '24'
+          height: '3'
+          fields:
+          - type: ITEM
+            name: itemid.0
+            value:
+              host: IBM FlashSystem by HTTP
+              key: fs.events.count
+          - type: STRING
+            name: reference
+            value: FSEVT
+        - type: item
+          name: API status
+          x: '48'
+          width: '24'
+          height: '3'
+          fields:
+          - type: ITEM
+            name: itemid.0
+            value:
+              host: IBM FlashSystem by HTTP
+              key: fs.api.status
+          - type: STRING
+            name: reference
+            value: FSAPI
+        - type: graph
+          name: IOPS
+          y: '3'
+          width: '36'
+          height: '5'
+          fields:
+          - type: GRAPH
+            name: graphid.0
+            value:
+              host: IBM FlashSystem by HTTP
+              name: 'FlashSystem: IOPS'
+          - type: STRING
+            name: reference
+            value: FSIOP
+        - type: graph
+          name: Throughput
+          x: '36'
+          y: '3'
+          width: '36'
+          height: '5'
+          fields:
+          - type: GRAPH
+            name: graphid.0
+            value:
+              host: IBM FlashSystem by HTTP
+              name: 'FlashSystem: Throughput'
+          - type: STRING
+            name: reference
+            value: FSTHR
+        - type: graph
+          name: Volume latency
+          y: '8'
+          width: '36'
+          height: '5'
+          fields:
+          - type: GRAPH
+            name: graphid.0
+            value:
+              host: IBM FlashSystem by HTTP
+              name: 'FlashSystem: Volume latency'
+          - type: STRING
+            name: reference
+            value: FSLAT
+        - type: graph
+          name: CPU and write cache
+          x: '36'
+          y: '8'
+          width: '36'
+          height: '5'
+          fields:
+          - type: GRAPH
+            name: graphid.0
+            value:
+              host: IBM FlashSystem by HTTP
+              name: 'FlashSystem: CPU and write cache'
+          - type: STRING
+            name: reference
+            value: FSCPU
+        - type: graphprototype
+          name: Pool usage
+          y: '13'
+          width: '72'
+          height: '5'
+          fields:
+          - type: INTEGER
+            name: columns
+            value: '3'
+          - type: GRAPH_PROTOTYPE
+            name: graphid.0
+            value:
+              host: IBM FlashSystem by HTTP
+              name: 'FlashSystem: Pool [{#NAME}]: Usage'
+          - type: STRING
+            name: reference
+            value: FSPOL
+        - type: graphprototype
+          name: Node latency
+          y: '18'
+          width: '72'
+          height: '5'
+          fields:
+          - type: INTEGER
+            name: columns
+            value: '2'
+          - type: GRAPH_PROTOTYPE
+            name: graphid.0
+            value:
+              host: IBM FlashSystem by HTTP
+              name: 'FlashSystem: Node [{#NAME}]: Volume latency'
+          - type: STRING
+            name: reference
+            value: FSNLT
+    valuemaps:
+    - uuid: 1d158172f1ef5b19a3a947f0294f649b
+      name: FlashSystem status
+      mappings:
+      - value: '0'
+        newvalue: Online
+      - value: '1'
+        newvalue: Degraded
+      - value: '2'
+        newvalue: Offline
+      - value: '3'
+        newvalue: Service / excluded
+      - value: '9'
+        newvalue: Unknown
+  graphs:
+  - uuid: eb39116c1ef75952bbe3b128bc7d2b63
+    name: 'FlashSystem: IOPS'
+    graph_items:
+    - color: 1A7C11
+      item:
+        host: IBM FlashSystem by HTTP
+        key: fs.perf[vdisk_r_io,cur]
+    - sortorder: '1'
+      color: F63100
+      item:
+        host: IBM FlashSystem by HTTP
+        key: fs.perf[vdisk_w_io,cur]
+  - uuid: 1ee78cfe183a504193e99c79f9a69654
+    name: 'FlashSystem: Throughput'
+    graph_items:
+    - color: 1A7C11
+      item:
+        host: IBM FlashSystem by HTTP
+        key: fs.perf[vdisk_r_mb,cur]
+    - sortorder: '1'
+      color: F63100
+      item:
+        host: IBM FlashSystem by HTTP
+        key: fs.perf[vdisk_w_mb,cur]
+  - uuid: 36661631c9fd513fa9ca2e5d6e6746a1
+    name: 'FlashSystem: Volume latency'
+    graph_items:
+    - color: 1A7C11
+      item:
+        host: IBM FlashSystem by HTTP
+        key: fs.perf[vdisk_r_ms,cur]
+    - sortorder: '1'
+      color: F63100
+      item:
+        host: IBM FlashSystem by HTTP
+        key: fs.perf[vdisk_w_ms,cur]
+    - sortorder: '2'
+      color: 2774A4
+      item:
+        host: IBM FlashSystem by HTTP
+        key: fs.perf[vdisk_r_ms,peak]
+    - sortorder: '3'
+      color: A54F10
+      item:
+        host: IBM FlashSystem by HTTP
+        key: fs.perf[vdisk_w_ms,peak]
+  - uuid: ecd1cfbfc5885d58824a94efa3c94c03
+    name: 'FlashSystem: CPU and write cache'
+    graph_items:
+    - color: 1A7C11
+      item:
+        host: IBM FlashSystem by HTTP
+        key: fs.perf[cpu_pc,cur]
+    - sortorder: '1'
+      color: F63100
+      item:
+        host: IBM FlashSystem by HTTP
+        key: fs.perf[write_cache_pc,cur]
