@@ -29,12 +29,13 @@ Overview items (finished jobs in the last 24 h by status, active jobs, entities 
 ## Quick start
 
 1. **Create an API user in Commvault** – see [Commvault account](#commvault-account).
-2. **If needed - Trust the Command Center certificate** on the Zabbix server/proxy. The JavaScript `HttpRequest` object always verifies TLS and uses the system CA store. On RHEL:
+2. **Trust the Command Center certificate** on the Zabbix server/proxy. The template tells Zabbix to verify the certificate and the host name against the system CA store (`{$CV.TLS.VERIFY}` = 1; Zabbix itself does not verify unless asked to). Check it from the server/proxy with `curl -sS -o /dev/null -w '%{http_code}\n' https://commserve.example.com/commandcenter/api/` (no `-k`): an HTTP code means the certificate is trusted, `SSL certificate problem` means the CA is missing. To add it on RHEL:
    ```bash
    cp internal-root-ca.crt /etc/pki/ca-trust/source/anchors/
    update-ca-trust
    systemctl restart zabbix-server   # or zabbix-proxy
    ```
+   Setting `{$CV.TLS.VERIFY}` to 0 skips the check, but then the API password is sent to whatever answers at `{$CV.API.URL}` – use it only for a first test.
 3. **Import** `template_app_commvault_http.yaml` (*Data collection → Templates → Import*).
 4. **Create a host** (e.g. `commserve01`, no interface needed), assign it to the proxy that can reach the API, link `Commvault by HTTP` and set at least:
    - `{$CV.API.URL}` – e.g. `https://commserve.example.com/commandcenter/api` (Web Server: `/webconsole/api`)
@@ -108,6 +109,7 @@ All entity triggers depend on *API unavailable* and *No data from the job collec
 | `{$CV.API.PASSWORD}` | – (secret) | API password |
 | `{$CV.API.DOMAIN}` | – | Optional `domain` for `POST /Login` |
 | `{$CV.API.PROXY}` | – | Optional HTTP proxy |
+| `{$CV.TLS.VERIFY}` | `1` | Verify the TLS certificate and host name (1) or not (0) |
 | `{$CV.API.TIMEOUT}` | `120s` | Script timeout (max 600s) |
 | `{$CV.API.PAGE_SIZE}` | `1000` | Records per page |
 | `{$CV.API.MAX_PAGES}` | `50` | Page limit per call (a warning is raised when reached) |

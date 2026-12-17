@@ -15,14 +15,14 @@ zabbix_export:
 
       Setup:
       1. Create a read-only Commvault user for the API.
-      2. Make sure the Zabbix server/proxy trusts the Command Center TLS certificate (system CA store).
+      2. Make sure the Zabbix server/proxy trusts the Command Center TLS certificate (system CA store); verification is on by default ({$CV.TLS.VERIFY}=1).
       3. Set {$CV.API.URL}, {$CV.API.USERNAME}, {$CV.API.PASSWORD} on the host and link this template.
       See README.md for permissions, macros, RPO tuning and troubleshooting.
 
-      Template version: 8.0-1
+      Template version: 8.0-2
     vendor:
       name: Custom
-      version: 8.0-1
+      version: 8.0-2
     groups:
     - name: Templates/Applications
     items:
@@ -54,6 +54,7 @@ zabbix_export:
         var CV = {
             url: '',
             proxy: '',
+            tlsVerify: true,
             token: null,
             req: null,
             pageSize: 1000,
@@ -120,7 +121,8 @@ zabbix_export:
             var req, url = CV.url + path, resp, code, i, data;
 
             if (CV.req === null) {
-                CV.req = new HttpRequest();
+                // Zabbix HttpRequest verifies TLS only when asked to; {$CV.TLS.VERIFY}=0 turns it off.
+                CV.req = new HttpRequest({SSLVerifyPeer: CV.tlsVerify, SSLVerifyHost: CV.tlsVerify});
                 if (CV.proxy !== '') {
                     CV.req.setProxy(CV.proxy);
                 }
@@ -540,6 +542,7 @@ zabbix_export:
             t0 = Date.now();
             CV.url = str(p.url).trim().replace(/\/+$/, '');
             CV.proxy = str(p.proxy).trim();
+            CV.tlsVerify = str(p.tls_verify).trim() !== '0';
             if (!/^https?:\/\/\S+$/i.test(CV.url)) {
                 throw 'Invalid API URL "' + CV.url + '" - set macro CV.API.URL, e.g. https://commserve.example.com/commandcenter/api';
             }
@@ -740,6 +743,8 @@ zabbix_export:
         value: '{$CV.API.DOMAIN}'
       - name: proxy
         value: '{$CV.API.PROXY}'
+      - name: tls_verify
+        value: '{$CV.TLS.VERIFY}'
       - name: page_size
         value: '{$CV.API.PAGE_SIZE}'
       - name: max_pages
@@ -781,6 +786,7 @@ zabbix_export:
         var CV = {
             url: '',
             proxy: '',
+            tlsVerify: true,
             token: null,
             req: null,
             pageSize: 1000,
@@ -829,7 +835,8 @@ zabbix_export:
             var req, url = CV.url + path, resp, code, i, data;
 
             if (CV.req === null) {
-                CV.req = new HttpRequest();
+                // Zabbix HttpRequest verifies TLS only when asked to; {$CV.TLS.VERIFY}=0 turns it off.
+                CV.req = new HttpRequest({SSLVerifyPeer: CV.tlsVerify, SSLVerifyHost: CV.tlsVerify});
                 if (CV.proxy !== '') {
                     CV.req.setProxy(CV.proxy);
                 }
@@ -1077,6 +1084,7 @@ zabbix_export:
 
             CV.url = str(p.url).trim().replace(/\/+$/, '');
             CV.proxy = str(p.proxy).trim();
+            CV.tlsVerify = str(p.tls_verify).trim() !== '0';
             if (!/^https?:\/\/\S+$/i.test(CV.url)) {
                 throw 'Invalid API URL "' + CV.url + '" - set macro CV.API.URL, e.g. https://commserve.example.com/commandcenter/api';
             }
@@ -1142,6 +1150,8 @@ zabbix_export:
         value: '{$CV.API.DOMAIN}'
       - name: proxy
         value: '{$CV.API.PROXY}'
+      - name: tls_verify
+        value: '{$CV.TLS.VERIFY}'
       - name: page_size
         value: '{$CV.API.PAGE_SIZE}'
       - name: max_pages
@@ -2987,6 +2997,9 @@ zabbix_export:
     - macro: '{$CV.API.PROXY}'
       value: ''
       description: Optional HTTP proxy for the API, e.g. http://proxy:3128.
+    - macro: '{$CV.TLS.VERIFY}'
+      value: '1'
+      description: 1 - verify the Command Center TLS certificate and host name (recommended), 0 - do not verify.
     - macro: '{$CV.API.TIMEOUT}'
       value: 120s
       description: Timeout of the collector scripts (max 600s).
