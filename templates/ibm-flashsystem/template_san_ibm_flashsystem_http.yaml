@@ -1255,6 +1255,7 @@ zabbix_export:
           expression: nodata(/IBM FlashSystem by HTTP/fs.api.status,{$FS.NODATA.TIME})=1
         - name: 'FlashSystem: CPU utilization is too high (over {$FS.CPU.HIGH} for {$FS.PERF.TIME})'
           expression: avg(/IBM FlashSystem by HTTP/fs.perf[cpu_pc,cur],{$FS.PERF.TIME})>{$FS.CPU.HIGH}
+          recovery_expression: avg(/IBM FlashSystem by HTTP/fs.perf[cpu_pc,cur],{$FS.PERF.TIME})<{$FS.CPU.HIGH}*0.8
         tags:
         - tag: scope
           value: performance
@@ -1580,6 +1581,7 @@ zabbix_export:
           expression: nodata(/IBM FlashSystem by HTTP/fs.api.status,{$FS.NODATA.TIME})=1
         - name: 'FlashSystem: Volume read latency is too high (over {$FS.LATENCY.HIGH} for {$FS.PERF.TIME})'
           expression: avg(/IBM FlashSystem by HTTP/fs.perf[vdisk_r_ms,cur],{$FS.PERF.TIME})>{$FS.LATENCY.HIGH}
+          recovery_expression: avg(/IBM FlashSystem by HTTP/fs.perf[vdisk_r_ms,cur],{$FS.PERF.TIME})<{$FS.LATENCY.HIGH}*0.8
         tags:
         - tag: scope
           value: performance
@@ -1649,6 +1651,7 @@ zabbix_export:
           expression: nodata(/IBM FlashSystem by HTTP/fs.api.status,{$FS.NODATA.TIME})=1
         - name: 'FlashSystem: Volume write latency is too high (over {$FS.LATENCY.HIGH} for {$FS.PERF.TIME})'
           expression: avg(/IBM FlashSystem by HTTP/fs.perf[vdisk_w_ms,cur],{$FS.PERF.TIME})>{$FS.LATENCY.HIGH}
+          recovery_expression: avg(/IBM FlashSystem by HTTP/fs.perf[vdisk_w_ms,cur],{$FS.PERF.TIME})<{$FS.LATENCY.HIGH}*0.8
         tags:
         - tag: scope
           value: performance
@@ -2922,6 +2925,7 @@ zabbix_export:
             expression: nodata(/IBM FlashSystem by HTTP/fs.api.status,{$FS.NODATA.TIME})=1
           - name: 'FlashSystem: Node [{#NAME}]: CPU utilization is too high (over {$FS.CPU.HIGH} for {$FS.PERF.TIME})'
             expression: avg(/IBM FlashSystem by HTTP/fs.node.perf[{#ID},cpu_pc],{$FS.PERF.TIME})>{$FS.CPU.HIGH}
+            recovery_expression: avg(/IBM FlashSystem by HTTP/fs.node.perf[{#ID},cpu_pc],{$FS.PERF.TIME})<{$FS.CPU.HIGH}*0.8
           tags:
           - tag: scope
             value: performance
@@ -3118,6 +3122,7 @@ zabbix_export:
             expression: nodata(/IBM FlashSystem by HTTP/fs.api.status,{$FS.NODATA.TIME})=1
           - name: 'FlashSystem: Node [{#NAME}]: Volume read latency is too high (over {$FS.LATENCY.HIGH} for {$FS.PERF.TIME})'
             expression: avg(/IBM FlashSystem by HTTP/fs.node.perf[{#ID},vdisk_r_ms],{$FS.PERF.TIME})>{$FS.LATENCY.HIGH}
+            recovery_expression: avg(/IBM FlashSystem by HTTP/fs.node.perf[{#ID},vdisk_r_ms],{$FS.PERF.TIME})<{$FS.LATENCY.HIGH}*0.8
           tags:
           - tag: scope
             value: performance
@@ -3172,6 +3177,7 @@ zabbix_export:
             expression: nodata(/IBM FlashSystem by HTTP/fs.api.status,{$FS.NODATA.TIME})=1
           - name: 'FlashSystem: Node [{#NAME}]: Volume write latency is too high (over {$FS.LATENCY.HIGH} for {$FS.PERF.TIME})'
             expression: avg(/IBM FlashSystem by HTTP/fs.node.perf[{#ID},vdisk_w_ms],{$FS.PERF.TIME})>{$FS.LATENCY.HIGH}
+            recovery_expression: avg(/IBM FlashSystem by HTTP/fs.node.perf[{#ID},vdisk_w_ms],{$FS.PERF.TIME})<{$FS.LATENCY.HIGH}*0.8
           tags:
           - tag: scope
             value: performance
