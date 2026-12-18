@@ -1,7 +1,7 @@
 zabbix_export:
   version: '7.0'
   template_groups:
-  - uuid: 9bb4394991d3449cb5c6666c6ec30962
+  - uuid: 7c2cb727f85b492d88cd56e17127c64d
     name: Templates/SAN
   templates:
   - uuid: 0ce5bd723cbe4bd19bd4e39f4787c2ca
