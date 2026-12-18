@@ -1,10 +1,10 @@
 zabbix_export:
   version: '7.0'
   template_groups:
-  - uuid: 9bb4394991d3549cb5c6666c6ec30962
+  - uuid: 7c2cb727f85b492d88cd56e17127c64d
     name: Templates/SAN
   templates:
-  - uuid: 0ce5bd723cbe5bd19bd4e39f4787c2ca
+  - uuid: 0ce5bd723cbe4bd19bd4e39f4787c2ca
     template: IBM FlashSystem by HTTP
     name: IBM FlashSystem by HTTP
     description: |-
@@ -22,7 +22,7 @@ zabbix_export:
     groups:
     - name: Templates/SAN
     items:
-    - uuid: 27ed5e3beaf7531ca111eaed60dcc334
+    - uuid: 27ed5e3beaf7431ca111eaed60dcc334
       name: 'FlashSystem: Get status data'
       type: SCRIPT
       key: fs.status.get
@@ -615,7 +615,7 @@ zabbix_export:
       tags:
       - tag: component
         value: raw
-    - uuid: 6d4a000b5993595bba1b6121773c9c41
+    - uuid: 6d4a000b5993495bba1b6121773c9c41
       name: 'FlashSystem: Get drive wear data'
       type: SCRIPT
       key: fs.drive.get
@@ -894,7 +894,7 @@ zabbix_export:
       tags:
       - tag: component
         value: raw
-    - uuid: d10614a2ed0056adbb497823731489ea
+    - uuid: d10614a2ed0046adbb497823731489ea
       name: 'FlashSystem: API status'
       type: DEPENDENT
       key: fs.api.status
@@ -911,7 +911,7 @@ zabbix_export:
       - tag: component
         value: api
       triggers:
-      - uuid: 574b0d7d192b5d0abaf2c670952ebe53
+      - uuid: 574b0d7d192b4d0abaf2c670952ebe53
         expression: max(/IBM FlashSystem by HTTP/fs.api.status,#2)=0
         name: 'FlashSystem: Status collector failed (API unavailable or login failed)'
         priority: HIGH
@@ -919,7 +919,7 @@ zabbix_export:
         tags:
         - tag: scope
           value: availability
-      - uuid: db6dc322c0345fdbbc77cac1ee160589
+      - uuid: db6dc322c0344fdbbc77cac1ee160589
         expression: nodata(/IBM FlashSystem by HTTP/fs.api.status,{$FS.NODATA.TIME})=1
         name: 'FlashSystem: No data from the status collector for {$FS.NODATA.TIME}'
         priority: AVERAGE
@@ -927,7 +927,7 @@ zabbix_export:
         tags:
         - tag: scope
           value: availability
-    - uuid: f451045bb5a85a7fa84a7d6e0fd30822
+    - uuid: f451045bb5a84a7fa84a7d6e0fd30822
       name: 'FlashSystem: API error'
       type: DEPENDENT
       key: fs.api.error
@@ -946,7 +946,7 @@ zabbix_export:
       tags:
       - tag: component
         value: api
-    - uuid: 95d5b8e024d75ee3a0f5b72abaf8b035
+    - uuid: 95d5b8e024d74ee3a0f5b72abaf8b035
       name: 'FlashSystem: API login time'
       type: DEPENDENT
       key: fs.api.login_time
@@ -962,7 +962,7 @@ zabbix_export:
       tags:
       - tag: component
         value: api
-    - uuid: 25d98a03e2185db8ad5fb210d593c80c
+    - uuid: 25d98a03e2184db8ad5fb210d593c80c
       name: 'FlashSystem: Status collection time'
       type: DEPENDENT
       key: fs.api.collect_time
@@ -978,7 +978,7 @@ zabbix_export:
       tags:
       - tag: component
         value: api
-    - uuid: f1ae9bdc92d1523fbe288aed22e0c8a6
+    - uuid: f1ae9bdc92d1423fbe288aed22e0c8a6
       name: 'FlashSystem: Collector warnings'
       type: DEPENDENT
       key: fs.api.warnings
@@ -996,7 +996,7 @@ zabbix_export:
       - tag: component
         value: api
       triggers:
-      - uuid: 9f40fc9967515e5ea62fdfa9a7fce6f1
+      - uuid: 9f40fc9967514e5ea62fdfa9a7fce6f1
         expression: length(last(/IBM FlashSystem by HTTP/fs.api.warnings))>0
         name: 'FlashSystem: Status collector reported warnings'
         opdata: '{ITEM.LASTVALUE1}'
@@ -1008,7 +1008,7 @@ zabbix_export:
         tags:
         - tag: scope
           value: notice
-    - uuid: 9c12a2814a815c479014193f8a70d6af
+    - uuid: 9c12a2814a814c479014193f8a70d6af
       name: 'FlashSystem: Drive collector API status'
       type: DEPENDENT
       key: fs.drive.api.status
@@ -1024,7 +1024,7 @@ zabbix_export:
       - tag: component
         value: api
       triggers:
-      - uuid: 1293113c841654538d303695d3f95aeb
+      - uuid: 1293113c841644538d303695d3f95aeb
         expression: max(/IBM FlashSystem by HTTP/fs.drive.api.status,#2)=0
         name: 'FlashSystem: Drive wear collector failed'
         priority: AVERAGE
@@ -1035,7 +1035,7 @@ zabbix_export:
         tags:
         - tag: scope
           value: availability
-      - uuid: a06571e4b01156b39e50fb9bed478bbd
+      - uuid: a06571e4b01146b39e50fb9bed478bbd
         expression: nodata(/IBM FlashSystem by HTTP/fs.drive.api.status,{$FS.DRIVE.NODATA.TIME})=1
         name: 'FlashSystem: No data from the drive wear collector for {$FS.DRIVE.NODATA.TIME}'
         priority: AVERAGE
@@ -1045,7 +1045,7 @@ zabbix_export:
         tags:
         - tag: scope
           value: availability
-    - uuid: 2aeae7ba889652378cfe2d88e59e5239
+    - uuid: 2aeae7ba889642378cfe2d88e59e5239
       name: 'FlashSystem: Drive collector API error'
       type: DEPENDENT
       key: fs.drive.api.error
@@ -1064,7 +1064,7 @@ zabbix_export:
       tags:
       - tag: component
         value: api
-    - uuid: 4ef1d5a021165be19406a6f70b97cfad
+    - uuid: 4ef1d5a021164be19406a6f70b97cfad
       name: 'FlashSystem: Drive collector warnings'
       type: DEPENDENT
       key: fs.drive.api.warnings
@@ -1081,7 +1081,7 @@ zabbix_export:
       - tag: component
         value: api
       triggers:
-      - uuid: 6a8fc9bfa7e85496a1b074dd7ffe9d3c
+      - uuid: 6a8fc9bfa7e84496a1b074dd7ffe9d3c
         expression: length(last(/IBM FlashSystem by HTTP/fs.drive.api.warnings))>0
         name: 'FlashSystem: Drive wear collector reported warnings'
         opdata: '{ITEM.LASTVALUE1}'
@@ -1092,7 +1092,7 @@ zabbix_export:
         tags:
         - tag: scope
           value: notice
-    - uuid: d3280cb70e7458349e1818f921164a17
+    - uuid: d3280cb70e7448349e1818f921164a17
       name: 'FlashSystem: System name'
       type: DEPENDENT
       key: fs.system.name
@@ -1112,7 +1112,7 @@ zabbix_export:
       tags:
       - tag: component
         value: system
-    - uuid: 4990f5a653265e6abc0ee886935db306
+    - uuid: 4990f5a653264e6abc0ee886935db306
       name: 'FlashSystem: Code level'
       type: DEPENDENT
       key: fs.system.code_level
@@ -1132,7 +1132,7 @@ zabbix_export:
       tags:
       - tag: component
         value: system
-    - uuid: 55a72159882e5651afba71923dedf730
+    - uuid: 55a72159882e4651afba71923dedf730
       name: 'FlashSystem: Product'
       type: DEPENDENT
       key: fs.system.product
@@ -1152,7 +1152,7 @@ zabbix_export:
       tags:
       - tag: component
         value: system
-    - uuid: 66d27ab79dcc51f4bc93804d56b779d5
+    - uuid: 66d27ab79dcc41f4bc93804d56b779d5
       name: 'FlashSystem: System status'
       type: DEPENDENT
       key: fs.system.status
@@ -1175,7 +1175,7 @@ zabbix_export:
       - tag: component
         value: system
       triggers:
-      - uuid: 82b126651d9e5402a288f4851c623788
+      - uuid: 82b126651d9e4402a288f4851c623788
         expression: last(/IBM FlashSystem by HTTP/fs.system.status)>=1
         name: 'FlashSystem: System is not online'
         opdata: '{ITEM.LASTVALUE1}'
@@ -1189,7 +1189,7 @@ zabbix_export:
         tags:
         - tag: scope
           value: availability
-    - uuid: a931e915e3eb504f86195d4569281708
+    - uuid: a931e915e3eb404f86195d4569281708
       name: 'FlashSystem: Unfixed alerts'
       type: DEPENDENT
       key: fs.events.count
@@ -1206,7 +1206,7 @@ zabbix_export:
       tags:
       - tag: component
         value: events
-    - uuid: fff91c379880544ba69cb64aa6c9a5e7
+    - uuid: fff91c379880444ba69cb64aa6c9a5e7
       name: 'FlashSystem: CPU utilization'
       type: DEPENDENT
       key: fs.perf[cpu_pc,cur]
@@ -1224,7 +1224,7 @@ zabbix_export:
       - tag: component
         value: performance
       triggers:
-      - uuid: 3247834c02c95cb891ada7e7397c2643
+      - uuid: 3247834c02c94cb891ada7e7397c2643
         expression: avg(/IBM FlashSystem by HTTP/fs.perf[cpu_pc,cur],{$FS.PERF.TIME})>{$FS.CPU.HIGH}
         name: 'FlashSystem: CPU utilization is too high (over {$FS.CPU.HIGH} for {$FS.PERF.TIME})'
         opdata: 'Current: {ITEM.LASTVALUE1}'
@@ -1240,7 +1240,7 @@ zabbix_export:
         tags:
         - tag: scope
           value: performance
-      - uuid: 45e73c331a525ba08ccb0be3ddfda188
+      - uuid: 45e73c331a524ba08ccb0be3ddfda188
         expression: avg(/IBM FlashSystem by HTTP/fs.perf[cpu_pc,cur],{$FS.PERF.TIME})>{$FS.CPU.WARN}
         name: 'FlashSystem: CPU utilization is high (over {$FS.CPU.WARN} for {$FS.PERF.TIME})'
         opdata: 'Current: {ITEM.LASTVALUE1}'
@@ -1255,10 +1255,11 @@ zabbix_export:
           expression: nodata(/IBM FlashSystem by HTTP/fs.api.status,{$FS.NODATA.TIME})=1
         - name: 'FlashSystem: CPU utilization is too high (over {$FS.CPU.HIGH} for {$FS.PERF.TIME})'
           expression: avg(/IBM FlashSystem by HTTP/fs.perf[cpu_pc,cur],{$FS.PERF.TIME})>{$FS.CPU.HIGH}
+          recovery_expression: avg(/IBM FlashSystem by HTTP/fs.perf[cpu_pc,cur],{$FS.PERF.TIME})<{$FS.CPU.HIGH}*0.8
         tags:
         - tag: scope
           value: performance
-    - uuid: b378b2a433795f1ab83e63d713e9f533
+    - uuid: b378b2a433794f1ab83e63d713e9f533
       name: 'FlashSystem: CPU utilization (5 min peak)'
       type: DEPENDENT
       key: fs.perf[cpu_pc,peak]
@@ -1275,7 +1276,7 @@ zabbix_export:
       tags:
       - tag: component
         value: performance
-    - uuid: 9a8ad7f1703d59ba86a22dca1b2d52ac
+    - uuid: 9a8ad7f1703d49ba86a22dca1b2d52ac
       name: 'FlashSystem: Volume IOPS'
       type: DEPENDENT
       key: fs.perf[vdisk_io,cur]
@@ -1292,7 +1293,7 @@ zabbix_export:
       tags:
       - tag: component
         value: performance
-    - uuid: c1921410be1058919f499919647f1142
+    - uuid: c1921410be1048919f499919647f1142
       name: 'FlashSystem: Volume IOPS (5 min peak)'
       type: DEPENDENT
       key: fs.perf[vdisk_io,peak]
@@ -1309,7 +1310,7 @@ zabbix_export:
       tags:
       - tag: component
         value: performance
-    - uuid: e62ae99da8c558af9cef7c665cef8f43
+    - uuid: e62ae99da8c548af9cef7c665cef8f43
       name: 'FlashSystem: Volume read IOPS'
       type: DEPENDENT
       key: fs.perf[vdisk_r_io,cur]
@@ -1326,7 +1327,7 @@ zabbix_export:
       tags:
       - tag: component
         value: performance
-    - uuid: 163a8816e3a25a7fbbe73cedf97e56fa
+    - uuid: 163a8816e3a24a7fbbe73cedf97e56fa
       name: 'FlashSystem: Volume read IOPS (5 min peak)'
       type: DEPENDENT
       key: fs.perf[vdisk_r_io,peak]
@@ -1343,7 +1344,7 @@ zabbix_export:
       tags:
       - tag: component
         value: performance
-    - uuid: 4c087fe28a975199bc3ffe1495d58b70
+    - uuid: 4c087fe28a974199bc3ffe1495d58b70
       name: 'FlashSystem: Volume write IOPS'
       type: DEPENDENT
       key: fs.perf[vdisk_w_io,cur]
@@ -1360,7 +1361,7 @@ zabbix_export:
       tags:
       - tag: component
         value: performance
-    - uuid: 6d89b275e03c5ada99626d9d82d0381c
+    - uuid: 6d89b275e03c4ada99626d9d82d0381c
       name: 'FlashSystem: Volume write IOPS (5 min peak)'
       type: DEPENDENT
       key: fs.perf[vdisk_w_io,peak]
@@ -1377,7 +1378,7 @@ zabbix_export:
       tags:
       - tag: component
         value: performance
-    - uuid: 461609617fcf5c20b81ddc899a5d5993
+    - uuid: 461609617fcf4c20b81ddc899a5d5993
       name: 'FlashSystem: Volume throughput'
       type: DEPENDENT
       key: fs.perf[vdisk_mb,cur]
@@ -1397,7 +1398,7 @@ zabbix_export:
       tags:
       - tag: component
         value: performance
-    - uuid: 20a9f1275e82547aaa2311cc71c460be
+    - uuid: 20a9f1275e82447aaa2311cc71c460be
       name: 'FlashSystem: Volume throughput (5 min peak)'
       type: DEPENDENT
       key: fs.perf[vdisk_mb,peak]
@@ -1417,7 +1418,7 @@ zabbix_export:
       tags:
       - tag: component
         value: performance
-    - uuid: d893c19b56135280b748ff27c782f8fa
+    - uuid: d893c19b56134280b748ff27c782f8fa
       name: 'FlashSystem: Volume read throughput'
       type: DEPENDENT
       key: fs.perf[vdisk_r_mb,cur]
@@ -1437,7 +1438,7 @@ zabbix_export:
       tags:
       - tag: component
         value: performance
-    - uuid: 08e55b1930df5df3b2ecd3839028cae8
+    - uuid: 08e55b1930df4df3b2ecd3839028cae8
       name: 'FlashSystem: Volume read throughput (5 min peak)'
       type: DEPENDENT
       key: fs.perf[vdisk_r_mb,peak]
@@ -1457,7 +1458,7 @@ zabbix_export:
       tags:
       - tag: component
         value: performance
-    - uuid: 5be15781053d50b4b4a08a4f236de073
+    - uuid: 5be15781053d40b4b4a08a4f236de073
       name: 'FlashSystem: Volume write throughput'
       type: DEPENDENT
       key: fs.perf[vdisk_w_mb,cur]
@@ -1477,7 +1478,7 @@ zabbix_export:
       tags:
       - tag: component
         value: performance
-    - uuid: 4fd837a655d95f478fe2c15135f3a26d
+    - uuid: 4fd837a655d94f478fe2c15135f3a26d
       name: 'FlashSystem: Volume write throughput (5 min peak)'
       type: DEPENDENT
       key: fs.perf[vdisk_w_mb,peak]
@@ -1497,7 +1498,7 @@ zabbix_export:
       tags:
       - tag: component
         value: performance
-    - uuid: 70ecffcf9b1e5fc3a5f1c13006a01dc7
+    - uuid: 70ecffcf9b1e4fc3a5f1c13006a01dc7
       name: 'FlashSystem: Volume latency'
       type: DEPENDENT
       key: fs.perf[vdisk_ms,cur]
@@ -1514,7 +1515,7 @@ zabbix_export:
       tags:
       - tag: component
         value: performance
-    - uuid: 5be469f35e50561082d92999cdff4593
+    - uuid: 5be469f35e50461082d92999cdff4593
       name: 'FlashSystem: Volume latency (5 min peak)'
       type: DEPENDENT
       key: fs.perf[vdisk_ms,peak]
@@ -1531,7 +1532,7 @@ zabbix_export:
       tags:
       - tag: component
         value: performance
-    - uuid: eabaf90d704059d1aef7114451160f88
+    - uuid: eabaf90d704049d1aef7114451160f88
       name: 'FlashSystem: Volume read latency'
       type: DEPENDENT
       key: fs.perf[vdisk_r_ms,cur]
@@ -1549,7 +1550,7 @@ zabbix_export:
       - tag: component
         value: performance
       triggers:
-      - uuid: 9ec4ce8d00d95cfdb54ec938b0841ac1
+      - uuid: 9ec4ce8d00d94cfdb54ec938b0841ac1
         expression: avg(/IBM FlashSystem by HTTP/fs.perf[vdisk_r_ms,cur],{$FS.PERF.TIME})>{$FS.LATENCY.HIGH}
         name: 'FlashSystem: Volume read latency is too high (over {$FS.LATENCY.HIGH} for {$FS.PERF.TIME})'
         opdata: 'Current: {ITEM.LASTVALUE1}'
@@ -1565,7 +1566,7 @@ zabbix_export:
         tags:
         - tag: scope
           value: performance
-      - uuid: 30244999a9355edc98a3e43c821008d0
+      - uuid: 30244999a9354edc98a3e43c821008d0
         expression: avg(/IBM FlashSystem by HTTP/fs.perf[vdisk_r_ms,cur],{$FS.PERF.TIME})>{$FS.LATENCY.WARN}
         name: 'FlashSystem: Volume read latency is high (over {$FS.LATENCY.WARN} for {$FS.PERF.TIME})'
         opdata: 'Current: {ITEM.LASTVALUE1}'
@@ -1580,10 +1581,11 @@ zabbix_export:
           expression: nodata(/IBM FlashSystem by HTTP/fs.api.status,{$FS.NODATA.TIME})=1
         - name: 'FlashSystem: Volume read latency is too high (over {$FS.LATENCY.HIGH} for {$FS.PERF.TIME})'
           expression: avg(/IBM FlashSystem by HTTP/fs.perf[vdisk_r_ms,cur],{$FS.PERF.TIME})>{$FS.LATENCY.HIGH}
+          recovery_expression: avg(/IBM FlashSystem by HTTP/fs.perf[vdisk_r_ms,cur],{$FS.PERF.TIME})<{$FS.LATENCY.HIGH}*0.8
         tags:
         - tag: scope
           value: performance
-    - uuid: d3d8de796b6257d18fc8738f6e09b195
+    - uuid: d3d8de796b6247d18fc8738f6e09b195
       name: 'FlashSystem: Volume read latency (5 min peak)'
       type: DEPENDENT
       key: fs.perf[vdisk_r_ms,peak]
@@ -1600,7 +1602,7 @@ zabbix_export:
       tags:
       - tag: component
         value: performance
-    - uuid: f3962012de2b56aba2f27d397731685e
+    - uuid: f3962012de2b46aba2f27d397731685e
       name: 'FlashSystem: Volume write latency'
       type: DEPENDENT
       key: fs.perf[vdisk_w_ms,cur]
@@ -1618,7 +1620,7 @@ zabbix_export:
       - tag: component
         value: performance
       triggers:
-      - uuid: ecd256f2b5e854fda3908e4cedfe2b4e
+      - uuid: ecd256f2b5e844fda3908e4cedfe2b4e
         expression: avg(/IBM FlashSystem by HTTP/fs.perf[vdisk_w_ms,cur],{$FS.PERF.TIME})>{$FS.LATENCY.HIGH}
         name: 'FlashSystem: Volume write latency is too high (over {$FS.LATENCY.HIGH} for {$FS.PERF.TIME})'
         opdata: 'Current: {ITEM.LASTVALUE1}'
@@ -1634,7 +1636,7 @@ zabbix_export:
         tags:
         - tag: scope
           value: performance
-      - uuid: 78cc46da96eb57569bdad399e0f68398
+      - uuid: 78cc46da96eb47569bdad399e0f68398
         expression: avg(/IBM FlashSystem by HTTP/fs.perf[vdisk_w_ms,cur],{$FS.PERF.TIME})>{$FS.LATENCY.WARN}
         name: 'FlashSystem: Volume write latency is high (over {$FS.LATENCY.WARN} for {$FS.PERF.TIME})'
         opdata: 'Current: {ITEM.LASTVALUE1}'
@@ -1649,10 +1651,11 @@ zabbix_export:
           expression: nodata(/IBM FlashSystem by HTTP/fs.api.status,{$FS.NODATA.TIME})=1
         - name: 'FlashSystem: Volume write latency is too high (over {$FS.LATENCY.HIGH} for {$FS.PERF.TIME})'
           expression: avg(/IBM FlashSystem by HTTP/fs.perf[vdisk_w_ms,cur],{$FS.PERF.TIME})>{$FS.LATENCY.HIGH}
+          recovery_expression: avg(/IBM FlashSystem by HTTP/fs.perf[vdisk_w_ms,cur],{$FS.PERF.TIME})<{$FS.LATENCY.HIGH}*0.8
         tags:
         - tag: scope
           value: performance
-    - uuid: 6883911d9d745e3b9768bf13deccfe84
+    - uuid: 6883911d9d744e3b9768bf13deccfe84
       name: 'FlashSystem: Volume write latency (5 min peak)'
       type: DEPENDENT
       key: fs.perf[vdisk_w_ms,peak]
@@ -1669,7 +1672,7 @@ zabbix_export:
       tags:
       - tag: component
         value: performance
-    - uuid: a3663e9403c152cab96ac051c01ecaf6
+    - uuid: a3663e9403c142cab96ac051c01ecaf6
       name: 'FlashSystem: Drive read latency'
       type: DEPENDENT
       key: fs.perf[drive_r_ms,cur]
@@ -1686,7 +1689,7 @@ zabbix_export:
       tags:
       - tag: component
         value: performance
-    - uuid: b170896b97b158aaa5a17ea68c553577
+    - uuid: b170896b97b148aaa5a17ea68c553577
       name: 'FlashSystem: Drive read latency (5 min peak)'
       type: DEPENDENT
       key: fs.perf[drive_r_ms,peak]
@@ -1703,7 +1706,7 @@ zabbix_export:
       tags:
       - tag: component
         value: performance
-    - uuid: 92756ea7973b535a98d27fc9fab0df28
+    - uuid: 92756ea7973b435a98d27fc9fab0df28
       name: 'FlashSystem: Drive write latency'
       type: DEPENDENT
       key: fs.perf[drive_w_ms,cur]
@@ -1720,7 +1723,7 @@ zabbix_export:
       tags:
       - tag: component
         value: performance
-    - uuid: 62aa2ced70235ae4bbb0e56ce7d9c235
+    - uuid: 62aa2ced70234ae4bbb0e56ce7d9c235
       name: 'FlashSystem: Drive write latency (5 min peak)'
       type: DEPENDENT
       key: fs.perf[drive_w_ms,peak]
@@ -1737,7 +1740,7 @@ zabbix_export:
       tags:
       - tag: component
         value: performance
-    - uuid: 6af79ecb7d005a7783016615a627d7c2
+    - uuid: 6af79ecb7d004a7783016615a627d7c2
       name: 'FlashSystem: Write cache fullness'
       type: DEPENDENT
       key: fs.perf[write_cache_pc,cur]
@@ -1755,7 +1758,7 @@ zabbix_export:
       - tag: component
         value: performance
       triggers:
-      - uuid: 87bc1643b4df5ca1a0e125b07affaa92
+      - uuid: 87bc1643b4df4ca1a0e125b07affaa92
         expression: avg(/IBM FlashSystem by HTTP/fs.perf[write_cache_pc,cur],{$FS.PERF.TIME})>{$FS.CACHE.WRITE.WARN}
         name: 'FlashSystem: Write cache fullness is high (over {$FS.CACHE.WRITE.WARN} for {$FS.PERF.TIME})'
         opdata: 'Current: {ITEM.LASTVALUE1}'
@@ -1771,7 +1774,7 @@ zabbix_export:
         tags:
         - tag: scope
           value: performance
-    - uuid: 402094e8d0fe50aebea2a2960783869b
+    - uuid: 402094e8d0fe40aebea2a2960783869b
       name: 'FlashSystem: Write cache fullness (5 min peak)'
       type: DEPENDENT
       key: fs.perf[write_cache_pc,peak]
@@ -1788,7 +1791,7 @@ zabbix_export:
       tags:
       - tag: component
         value: performance
-    - uuid: 6c82365e36d15c1da08864a27eaf2ba1
+    - uuid: 6c82365e36d14c1da08864a27eaf2ba1
       name: 'FlashSystem: FC throughput'
       type: DEPENDENT
       key: fs.perf[fc_mb,cur]
@@ -1808,7 +1811,7 @@ zabbix_export:
       tags:
       - tag: component
         value: performance
-    - uuid: 3378f4c9d6e95b8eb116c11a6849ef0c
+    - uuid: 3378f4c9d6e94b8eb116c11a6849ef0c
       name: 'FlashSystem: FC throughput (5 min peak)'
       type: DEPENDENT
       key: fs.perf[fc_mb,peak]
@@ -1829,7 +1832,7 @@ zabbix_export:
       - tag: component
         value: performance
     discovery_rules:
-    - uuid: 9e43f0b4b61e509f93b6aa2689acf2ba
+    - uuid: 9e43f0b4b61e409f93b6aa2689acf2ba
       name: Node canister discovery
       type: DEPENDENT
       key: fs.node.discovery
@@ -1838,7 +1841,7 @@ zabbix_export:
       lifetime: 7d
       enabled_lifetime_type: DISABLE_NEVER
       item_prototypes:
-      - uuid: c63e5f3c0d215c3bbc9808841af35e54
+      - uuid: c63e5f3c0d214c3bbc9808841af35e54
         name: 'Node [{#NAME}]: Status'
         type: DEPENDENT
         key: fs.node.status[{#ID}]
@@ -1859,7 +1862,7 @@ zabbix_export:
         - tag: node
           value: '{#NAME}'
         trigger_prototypes:
-        - uuid: ce1edec01ebc50fe8707eee1315832e4
+        - uuid: ce1edec01ebc40fe8707eee1315832e4
           expression: last(/IBM FlashSystem by HTTP/fs.node.status[{#ID}])>=2
           name: 'FlashSystem: Node [{#NAME}] is offline or in service'
           opdata: '{ITEM.LASTVALUE1}'
@@ -1873,7 +1876,7 @@ zabbix_export:
           tags:
           - tag: scope
             value: availability
-        - uuid: bff52646e9c1576487089eb804578119
+        - uuid: bff52646e9c1476487089eb804578119
           expression: last(/IBM FlashSystem by HTTP/fs.node.status[{#ID}])=1
           name: 'FlashSystem: Node [{#NAME}] is degraded'
           opdata: '{ITEM.LASTVALUE1}'
@@ -1886,7 +1889,7 @@ zabbix_export:
           tags:
           - tag: scope
             value: availability
-      - uuid: d0358c399e445d7cb848403bdbac8b7a
+      - uuid: d0358c399e444d7cb848403bdbac8b7a
         name: 'Node [{#NAME}]: Configuration node'
         type: DEPENDENT
         key: fs.node.config_node[{#ID}]
@@ -1919,7 +1922,7 @@ zabbix_export:
         parameters:
         - $.nodes
         error_handler: DISCARD_VALUE
-    - uuid: 645a4d9d3b875c0ebde8a5bc721ee546
+    - uuid: 645a4d9d3b874c0ebde8a5bc721ee546
       name: Enclosure component discovery
       type: DEPENDENT
       key: fs.component.discovery
@@ -1928,7 +1931,7 @@ zabbix_export:
       lifetime: 7d
       enabled_lifetime_type: DISABLE_NEVER
       item_prototypes:
-      - uuid: bd17da6da16f574db727c838c66633f1
+      - uuid: bd17da6da16f474db727c838c66633f1
         name: '{#NAME}: Status'
         type: DEPENDENT
         key: fs.component.status[{#KEY}]
@@ -1952,7 +1955,7 @@ zabbix_export:
         - tag: hardware
           value: '{#TYPE}'
         trigger_prototypes:
-        - uuid: 7dceb1062dce5c35a801ae3496af93c9
+        - uuid: 7dceb1062dce4c35a801ae3496af93c9
           expression: last(/IBM FlashSystem by HTTP/fs.component.status[{#KEY}])>=1
           name: 'FlashSystem: {#NAME} is not online'
           opdata: '{ITEM.LASTVALUE1}'
@@ -1965,7 +1968,7 @@ zabbix_export:
           tags:
           - tag: scope
             value: availability
-      - uuid: ff47cc8d223d5cb5aad3b45422c4e360
+      - uuid: ff47cc8d223d4cb5aad3b45422c4e360
         name: '{#NAME}: Battery end-of-life warning'
         type: DEPENDENT
         key: fs.component.battery_eol[{#KEY}]
@@ -1987,7 +1990,7 @@ zabbix_export:
         - tag: hardware
           value: '{#TYPE}'
         trigger_prototypes:
-        - uuid: 98b66fd5d3f658d0b15f342a0a9605fc
+        - uuid: 98b66fd5d3f648d0b15f342a0a9605fc
           expression: last(/IBM FlashSystem by HTTP/fs.component.battery_eol[{#KEY}])=1
           name: 'FlashSystem: {#NAME} is near end of life'
           priority: WARNING
@@ -2000,7 +2003,7 @@ zabbix_export:
           tags:
           - tag: scope
             value: availability
-      - uuid: 28756bf97f9b537d9c99769241dd2009
+      - uuid: 28756bf97f9b437d9c99769241dd2009
         name: '{#NAME}: Battery charge'
         type: DEPENDENT
         key: fs.component.battery_charge[{#KEY}]
@@ -2051,7 +2054,7 @@ zabbix_export:
         parameters:
         - $.components
         error_handler: DISCARD_VALUE
-    - uuid: 584dc279a1a952d2b77e65d0d25b47e6
+    - uuid: 584dc279a1a942d2b77e65d0d25b47e6
       name: Drive discovery
       type: DEPENDENT
       key: fs.drive.discovery
@@ -2060,7 +2063,7 @@ zabbix_export:
       lifetime: 7d
       enabled_lifetime_type: DISABLE_NEVER
       item_prototypes:
-      - uuid: bddcc41b178250b791bcf3fb3506d46e
+      - uuid: bddcc41b178240b791bcf3fb3506d46e
         name: '{#NAME}: Status'
         type: DEPENDENT
         key: fs.drive.status[{#ID}]
@@ -2082,7 +2085,7 @@ zabbix_export:
         - tag: component
           value: drive
         trigger_prototypes:
-        - uuid: b0f51a31a87a5eff8b8dad27cfd62cf8
+        - uuid: b0f51a31a87a4eff8b8dad27cfd62cf8
           expression: last(/IBM FlashSystem by HTTP/fs.drive.status[{#ID}])=1
           name: 'FlashSystem: {#NAME} is degraded'
           priority: AVERAGE
@@ -2096,7 +2099,7 @@ zabbix_export:
           tags:
           - tag: scope
             value: availability
-      - uuid: 0246594a697653e6aeed6b563f3898f0
+      - uuid: 0246594a697643e6aeed6b563f3898f0
         name: '{#NAME}: Failed'
         type: DEPENDENT
         key: fs.drive.failed[{#ID}]
@@ -2115,7 +2118,7 @@ zabbix_export:
         tags:
         - tag: component
           value: drive
-      - uuid: f5611ea376f455099d428c7b8cbdeb4d
+      - uuid: f5611ea376f445099d428c7b8cbdeb4d
         name: '{#NAME}: Use'
         type: DEPENDENT
         key: fs.drive.use[{#ID}]
@@ -2136,7 +2139,7 @@ zabbix_export:
         - tag: component
           value: drive
       trigger_prototypes:
-      - uuid: 6cbbff28376e52a4b7353d1089751ac0
+      - uuid: 6cbbff28376e42a4b7353d1089751ac0
         expression: last(/IBM FlashSystem by HTTP/fs.drive.failed[{#ID}])=1 or last(/IBM FlashSystem by HTTP/fs.drive.status[{#ID}])>=2
         name: 'FlashSystem: {#NAME} failed or is offline'
         priority: HIGH
@@ -2163,7 +2166,7 @@ zabbix_export:
         parameters:
         - $.drives
         error_handler: DISCARD_VALUE
-    - uuid: 43f06be6ec7a52c989ddb5fd32b50085
+    - uuid: 43f06be6ec7a42c989ddb5fd32b50085
       name: Array discovery
       type: DEPENDENT
       key: fs.array.discovery
@@ -2172,7 +2175,7 @@ zabbix_export:
       lifetime: 7d
       enabled_lifetime_type: DISABLE_NEVER
       item_prototypes:
-      - uuid: 0aee87e41d0a5afcb3bad49eb954df4e
+      - uuid: 0aee87e41d0a4afcb3bad49eb954df4e
         name: 'Array [{#NAME}]: Status'
         type: DEPENDENT
         key: fs.array.status[{#ID}]
@@ -2193,7 +2196,7 @@ zabbix_export:
         tags:
         - tag: component
           value: array
-      - uuid: 116f9b27133a5428b82826f52bd16f5b
+      - uuid: 116f9b27133a4428b82826f52bd16f5b
         name: 'Array [{#NAME}]: RAID status'
         type: DEPENDENT
         key: fs.array.raid_status[{#ID}]
@@ -2214,7 +2217,7 @@ zabbix_export:
         tags:
         - tag: component
           value: array
-      - uuid: 28ec9080c33f506b807aba87fce94988
+      - uuid: 28ec9080c33f406b807aba87fce94988
         name: 'Array [{#NAME}]: Redundancy'
         type: DEPENDENT
         key: fs.array.redundancy[{#ID}]
@@ -2233,7 +2236,7 @@ zabbix_export:
         tags:
         - tag: component
           value: array
-      - uuid: 3e5677b8ecb6582bbd0ae61a7eb36847
+      - uuid: 3e5677b8ecb6482bbd0ae61a7eb36847
         name: 'Array [{#NAME}]: Spare protection OK'
         type: DEPENDENT
         key: fs.array.spare_ok[{#ID}]
@@ -2253,7 +2256,7 @@ zabbix_export:
         - tag: component
           value: array
         trigger_prototypes:
-        - uuid: 0c752b7cb9ea52369ce002c095423416
+        - uuid: 0c752b7cb9ea42369ce002c095423416
           expression: last(/IBM FlashSystem by HTTP/fs.array.spare_ok[{#ID}])=0
           name: 'FlashSystem: Array [{#NAME}] has no spare protection'
           priority: AVERAGE
@@ -2267,7 +2270,7 @@ zabbix_export:
           - tag: scope
             value: availability
       trigger_prototypes:
-      - uuid: 432190f5c5565bb1b71bee2051c35c06
+      - uuid: 432190f5c5564bb1b71bee2051c35c06
         expression: last(/IBM FlashSystem by HTTP/fs.array.raid_status[{#ID}])>=1 or last(/IBM FlashSystem by HTTP/fs.array.status[{#ID}])>=1
         name: 'FlashSystem: Array [{#NAME}] is degraded or rebuilding'
         priority: HIGH
@@ -2292,7 +2295,7 @@ zabbix_export:
         parameters:
         - $.arrays
         error_handler: DISCARD_VALUE
-    - uuid: 3c83a615ee2955b29879dfdf29514cdd
+    - uuid: 3c83a615ee2945b29879dfdf29514cdd
       name: Port discovery
       type: DEPENDENT
       key: fs.port.discovery
@@ -2312,7 +2315,7 @@ zabbix_export:
       enabled_lifetime_type: DISABLE_NEVER
       description: Discovers FC and Ethernet ports that are up. A port that goes down stays monitored for 7 days.
       item_prototypes:
-      - uuid: 289800b043bc565ab7d204c47ded7604
+      - uuid: 289800b043bc465ab7d204c47ded7604
         name: '{#NAME}: Link up'
         type: DEPENDENT
         key: fs.port.up[{#KEY}]
@@ -2331,7 +2334,7 @@ zabbix_export:
         - tag: port
           value: '{#TYPE}'
         trigger_prototypes:
-        - uuid: 8f678c363125527da28a58d85a84f50c
+        - uuid: 8f678c363125427da28a58d85a84f50c
           expression: max(/IBM FlashSystem by HTTP/fs.port.up[{#KEY}],5m)=0
           name: 'FlashSystem: {#NAME} is down'
           priority: AVERAGE
@@ -2344,7 +2347,7 @@ zabbix_export:
           tags:
           - tag: scope
             value: availability
-      - uuid: 13b0e073d6b05c9089f69b8044872cd2
+      - uuid: 13b0e073d6b04c9089f69b8044872cd2
         name: '{#NAME}: Speed'
         type: DEPENDENT
         key: fs.port.speed[{#KEY}]
@@ -2382,7 +2385,7 @@ zabbix_export:
         parameters:
         - $.ports
         error_handler: DISCARD_VALUE
-    - uuid: 7fa5815c08a35830a8b7ce2a02b3f4ef
+    - uuid: 7fa5815c08a34830a8b7ce2a02b3f4ef
       name: Event log alert discovery
       type: DEPENDENT
       key: fs.event.discovery
@@ -2397,7 +2400,7 @@ zabbix_export:
       lifetime_type: DELETE_IMMEDIATELY
       description: One entity per unfixed alert. Fixed alerts disappear immediately.
       item_prototypes:
-      - uuid: ea28e1b4d87a503eb51568eb133c26d5
+      - uuid: ea28e1b4d87a403eb51568eb133c26d5
         name: 'Event {#SEQ}: Unfixed'
         type: DEPENDENT
         key: fs.event.present[{#SEQ}]
@@ -2419,7 +2422,7 @@ zabbix_export:
         - tag: component
           value: events
         trigger_prototypes:
-        - uuid: 63199eb861315299a0a082c98f785cea
+        - uuid: 63199eb861314299a0a082c98f785cea
           expression: last(/IBM FlashSystem by HTTP/fs.event.present[{#SEQ}])=1
           name: 'FlashSystem: Event log alert [{#OBJECT}]: {#TEXT}'
           opdata: 'Error code: {#ERRCODE}'
@@ -2467,7 +2470,7 @@ zabbix_export:
         parameters:
         - $.events
         error_handler: DISCARD_VALUE
-    - uuid: ce58b2e5102a5575b9bd45f334ed35f9
+    - uuid: ce58b2e5102a4575b9bd45f334ed35f9
       name: Pool discovery
       type: DEPENDENT
       key: fs.pool.discovery
@@ -2486,7 +2489,7 @@ zabbix_export:
       lifetime: 7d
       enabled_lifetime_type: DISABLE_NEVER
       item_prototypes:
-      - uuid: 3aceea2351245926b7acd3614b041db7
+      - uuid: 3aceea2351244926b7acd3614b041db7
         name: 'Pool [{#NAME}]: Status'
         type: DEPENDENT
         key: fs.pool.status[{#ID}]
@@ -2510,7 +2513,7 @@ zabbix_export:
         - tag: pool
           value: '{#NAME}'
         trigger_prototypes:
-        - uuid: d49878bcecdb54c8a7848bcf4bb189da
+        - uuid: d49878bcecdb44c8a7848bcf4bb189da
           expression: last(/IBM FlashSystem by HTTP/fs.pool.status[{#ID}])>=1
           name: 'FlashSystem: Pool [{#NAME}] is not online'
           opdata: '{ITEM.LASTVALUE1}'
@@ -2523,7 +2526,7 @@ zabbix_export:
           tags:
           - tag: scope
             value: availability
-      - uuid: 4d78e7414ecb59de856cbac9f4e9c82d
+      - uuid: 4d78e7414ecb49de856cbac9f4e9c82d
         name: 'Pool [{#NAME}]: Capacity (logical)'
         type: DEPENDENT
         key: fs.pool.cap[{#ID}]
@@ -2542,7 +2545,7 @@ zabbix_export:
           value: pool
         - tag: pool
           value: '{#NAME}'
-      - uuid: ef2a66ae484551b99becdf5504561891
+      - uuid: ef2a66ae484541b99becdf5504561891
         name: 'Pool [{#NAME}]: Used (logical)'
         type: DEPENDENT
         key: fs.pool.used[{#ID}]
@@ -2561,7 +2564,7 @@ zabbix_export:
           value: pool
         - tag: pool
           value: '{#NAME}'
-      - uuid: 0f288bf2c5c45b1e9811658234c2dae5
+      - uuid: 0f288bf2c5c44b1e9811658234c2dae5
         name: 'Pool [{#NAME}]: Used, % (logical)'
         type: DEPENDENT
         key: fs.pool.pused[{#ID}]
@@ -2580,7 +2583,7 @@ zabbix_export:
           value: pool
         - tag: pool
           value: '{#NAME}'
-      - uuid: 00fdedb2093954959aa6398d99114fbd
+      - uuid: 00fdedb2093944959aa6398d99114fbd
         name: 'Pool [{#NAME}]: Physical capacity'
         type: DEPENDENT
         key: fs.pool.phys_cap[{#ID}]
@@ -2592,8 +2595,8 @@ zabbix_export:
           parameters:
           - $.pools[?(@.id == '{#ID}')].phys_cap.first()
           error_handler: DISCARD_VALUE
-        - type: VALIDATE_RANGE
-          parameters: &id001
+        - type: IN_RANGE
+          parameters:
           - '0'
           - ''
           error_handler: DISCARD_VALUE
@@ -2604,7 +2607,7 @@ zabbix_export:
           value: pool
         - tag: pool
           value: '{#NAME}'
-      - uuid: 858f4b5aedde56ff84a21c36ffe2426c
+      - uuid: 858f4b5aedde46ff84a21c36ffe2426c
         name: 'Pool [{#NAME}]: Physical used'
         type: DEPENDENT
         key: fs.pool.phys_used[{#ID}]
@@ -2616,8 +2619,10 @@ zabbix_export:
           parameters:
           - $.pools[?(@.id == '{#ID}')].phys_used.first()
           error_handler: DISCARD_VALUE
-        - type: VALIDATE_RANGE
-          parameters: *id001
+        - type: IN_RANGE
+          parameters:
+          - '0'
+          - ''
           error_handler: DISCARD_VALUE
         master_item:
           key: fs.status.get
@@ -2626,7 +2631,7 @@ zabbix_export:
           value: pool
         - tag: pool
           value: '{#NAME}'
-      - uuid: 816f243c43c85d4fb7eba52bb52eba57
+      - uuid: 816f243c43c84d4fb7eba52bb52eba57
         name: 'Pool [{#NAME}]: Physical used, %'
         type: DEPENDENT
         key: fs.pool.phys_pused[{#ID}]
@@ -2638,8 +2643,10 @@ zabbix_export:
           parameters:
           - $.pools[?(@.id == '{#ID}')].phys_pused.first()
           error_handler: DISCARD_VALUE
-        - type: VALIDATE_RANGE
-          parameters: *id001
+        - type: IN_RANGE
+          parameters:
+          - '0'
+          - ''
           error_handler: DISCARD_VALUE
         master_item:
           key: fs.status.get
@@ -2648,7 +2655,7 @@ zabbix_export:
           value: pool
         - tag: pool
           value: '{#NAME}'
-      - uuid: 94efea1825355a2eb062cdae26b9eb68
+      - uuid: 94efea1825354a2eb062cdae26b9eb68
         name: 'Pool [{#NAME}]: Used, higher of logical and physical'
         type: DEPENDENT
         key: fs.pool.pused_max[{#ID}]
@@ -2668,7 +2675,7 @@ zabbix_export:
         - tag: pool
           value: '{#NAME}'
         trigger_prototypes:
-        - uuid: 15318a11e9dc5c11ba02f266d7173081
+        - uuid: 15318a11e9dc4c11ba02f266d7173081
           expression: last(/IBM FlashSystem by HTTP/fs.pool.pused_max[{#ID}])>{$FS.POOL.PUSED.HIGH:"{#NAME}"}
           name: 'FlashSystem: Pool [{#NAME}] is over {$FS.POOL.PUSED.HIGH:"{#NAME}"}% full'
           opdata: 'Used: {ITEM.LASTVALUE1}'
@@ -2682,7 +2689,7 @@ zabbix_export:
           tags:
           - tag: scope
             value: capacity
-        - uuid: 1d9e73ddb6935bffab0d55a93afd0d0b
+        - uuid: 1d9e73ddb6934bffab0d55a93afd0d0b
           expression: last(/IBM FlashSystem by HTTP/fs.pool.pused_max[{#ID}])>{$FS.POOL.PUSED.WARN:"{#NAME}"}
           name: 'FlashSystem: Pool [{#NAME}] is over {$FS.POOL.PUSED.WARN:"{#NAME}"}% full'
           opdata: 'Used: {ITEM.LASTVALUE1}'
@@ -2697,7 +2704,7 @@ zabbix_export:
           tags:
           - tag: scope
             value: capacity
-        - uuid: 74a4f6d4f3b6584aac48a7aa613b0ea7
+        - uuid: 74a4f6d4f3b6484aac48a7aa613b0ea7
           expression: timeleft(/IBM FlashSystem by HTTP/fs.pool.pused_max[{#ID}],7d,100)<{$FS.POOL.TIMELEFT}
           name: 'FlashSystem: Pool [{#NAME}] will be full in less than {$FS.POOL.TIMELEFT}'
           priority: WARNING
@@ -2712,7 +2719,7 @@ zabbix_export:
           tags:
           - tag: scope
             value: capacity
-      - uuid: 624bda2dc5e45c64804c29d0f400d3c5
+      - uuid: 624bda2dc5e44c64804c29d0f400d3c5
         name: 'Pool [{#NAME}]: Data reduction ratio'
         type: DEPENDENT
         key: fs.pool.compression_ratio[{#ID}]
@@ -2723,8 +2730,10 @@ zabbix_export:
           parameters:
           - $.pools[?(@.id == '{#ID}')].compression_ratio.first()
           error_handler: DISCARD_VALUE
-        - type: VALIDATE_RANGE
-          parameters: *id001
+        - type: IN_RANGE
+          parameters:
+          - '0'
+          - ''
           error_handler: DISCARD_VALUE
         master_item:
           key: fs.status.get
@@ -2733,7 +2742,7 @@ zabbix_export:
           value: pool
         - tag: pool
           value: '{#NAME}'
-      - uuid: 16cc7e5c4f785483a1005c00079f0e8e
+      - uuid: 16cc7e5c4f784483a1005c00079f0e8e
         name: 'Pool [{#NAME}]: Overallocation'
         type: DEPENDENT
         key: fs.pool.overalloc[{#ID}]
@@ -2745,8 +2754,10 @@ zabbix_export:
           parameters:
           - $.pools[?(@.id == '{#ID}')].overalloc.first()
           error_handler: DISCARD_VALUE
-        - type: VALIDATE_RANGE
-          parameters: *id001
+        - type: IN_RANGE
+          parameters:
+          - '0'
+          - ''
           error_handler: DISCARD_VALUE
         master_item:
           key: fs.status.get
@@ -2768,7 +2779,7 @@ zabbix_export:
         - $.pools
         error_handler: DISCARD_VALUE
       graph_prototypes:
-      - uuid: 634d4891af8f5ebfa78b22f94de3b042
+      - uuid: 634d4891af8f4ebfa78b22f94de3b042
         name: 'FlashSystem: Pool [{#NAME}]: Usage'
         graph_items:
         - color: 1A7C11
@@ -2785,7 +2796,7 @@ zabbix_export:
           item:
             host: IBM FlashSystem by HTTP
             key: fs.pool.pused_max[{#ID}]
-    - uuid: e87b772f0994548aaf55500a5d02bf46
+    - uuid: e87b772f0994448aaf55500a5d02bf46
       name: MDisk discovery
       type: DEPENDENT
       key: fs.mdisk.discovery
@@ -2794,7 +2805,7 @@ zabbix_export:
       lifetime: 7d
       enabled_lifetime_type: DISABLE_NEVER
       item_prototypes:
-      - uuid: fc89430768bb5036b96966675382f61e
+      - uuid: fc89430768bb4036b96966675382f61e
         name: 'MDisk [{#NAME}]: Status'
         type: DEPENDENT
         key: fs.mdisk.status[{#ID}]
@@ -2816,7 +2827,7 @@ zabbix_export:
         - tag: component
           value: mdisk
         trigger_prototypes:
-        - uuid: d33a417b36d0577aa2585130ba57fa68
+        - uuid: d33a417b36d0477aa2585130ba57fa68
           expression: last(/IBM FlashSystem by HTTP/fs.mdisk.status[{#ID}])>=2
           name: 'FlashSystem: MDisk [{#NAME}] is offline'
           opdata: '{ITEM.LASTVALUE1}'
@@ -2829,7 +2840,7 @@ zabbix_export:
           tags:
           - tag: scope
             value: availability
-        - uuid: 4872ab8666f55729847141a79baf4497
+        - uuid: 4872ab8666f54729847141a79baf4497
           expression: last(/IBM FlashSystem by HTTP/fs.mdisk.status[{#ID}])=1
           name: 'FlashSystem: MDisk [{#NAME}] is degraded'
           opdata: '{ITEM.LASTVALUE1}'
@@ -2854,7 +2865,7 @@ zabbix_export:
         parameters:
         - $.mdisks
         error_handler: DISCARD_VALUE
-    - uuid: fd5bc37fff0d5b3fb5154ebc11ccc64c
+    - uuid: fd5bc37fff0d4b3fb5154ebc11ccc64c
       name: Node performance discovery
       type: DEPENDENT
       key: fs.perf.node.discovery
@@ -2863,7 +2874,7 @@ zabbix_export:
       lifetime: 7d
       enabled_lifetime_type: DISABLE_NEVER
       item_prototypes:
-      - uuid: e635e4a7a2a5510f82efa486b42b5ba9
+      - uuid: e635e4a7a2a5410f82efa486b42b5ba9
         name: 'Node [{#NAME}]: CPU utilization'
         type: DEPENDENT
         key: fs.node.perf[{#ID},cpu_pc]
@@ -2883,7 +2894,7 @@ zabbix_export:
         - tag: node
           value: '{#NAME}'
         trigger_prototypes:
-        - uuid: 39da7f311862524c8fcf284568ed5f43
+        - uuid: 39da7f311862424c8fcf284568ed5f43
           expression: avg(/IBM FlashSystem by HTTP/fs.node.perf[{#ID},cpu_pc],{$FS.PERF.TIME})>{$FS.CPU.HIGH}
           name: 'FlashSystem: Node [{#NAME}]: CPU utilization is too high (over {$FS.CPU.HIGH} for {$FS.PERF.TIME})'
           opdata: 'Current: {ITEM.LASTVALUE1}'
@@ -2899,7 +2910,7 @@ zabbix_export:
           tags:
           - tag: scope
             value: performance
-        - uuid: 96f05bb9a5e25d7daaf59c439206f599
+        - uuid: 96f05bb9a5e24d7daaf59c439206f599
           expression: avg(/IBM FlashSystem by HTTP/fs.node.perf[{#ID},cpu_pc],{$FS.PERF.TIME})>{$FS.CPU.WARN}
           name: 'FlashSystem: Node [{#NAME}]: CPU utilization is high (over {$FS.CPU.WARN} for {$FS.PERF.TIME})'
           opdata: 'Current: {ITEM.LASTVALUE1}'
@@ -2914,10 +2925,11 @@ zabbix_export:
             expression: nodata(/IBM FlashSystem by HTTP/fs.api.status,{$FS.NODATA.TIME})=1
           - name: 'FlashSystem: Node [{#NAME}]: CPU utilization is too high (over {$FS.CPU.HIGH} for {$FS.PERF.TIME})'
             expression: avg(/IBM FlashSystem by HTTP/fs.node.perf[{#ID},cpu_pc],{$FS.PERF.TIME})>{$FS.CPU.HIGH}
+            recovery_expression: avg(/IBM FlashSystem by HTTP/fs.node.perf[{#ID},cpu_pc],{$FS.PERF.TIME})<{$FS.CPU.HIGH}*0.8
           tags:
           - tag: scope
             value: performance
-      - uuid: e22c54163d0c5250b966679f953fa7ce
+      - uuid: e22c54163d0c4250b966679f953fa7ce
         name: 'Node [{#NAME}]: Volume IOPS'
         type: DEPENDENT
         key: fs.node.perf[{#ID},vdisk_io]
@@ -2936,7 +2948,7 @@ zabbix_export:
           value: performance
         - tag: node
           value: '{#NAME}'
-      - uuid: 459be3aa83dd56cd8bddfd511d243f85
+      - uuid: 459be3aa83dd46cd8bddfd511d243f85
         name: 'Node [{#NAME}]: Volume read IOPS'
         type: DEPENDENT
         key: fs.node.perf[{#ID},vdisk_r_io]
@@ -2955,7 +2967,7 @@ zabbix_export:
           value: performance
         - tag: node
           value: '{#NAME}'
-      - uuid: 2d7142ec10465e0ab6e4b2f0717a8377
+      - uuid: 2d7142ec10464e0ab6e4b2f0717a8377
         name: 'Node [{#NAME}]: Volume write IOPS'
         type: DEPENDENT
         key: fs.node.perf[{#ID},vdisk_w_io]
@@ -2974,7 +2986,7 @@ zabbix_export:
           value: performance
         - tag: node
           value: '{#NAME}'
-      - uuid: e349cbeab21e522786df0ef285180d63
+      - uuid: e349cbeab21e422786df0ef285180d63
         name: 'Node [{#NAME}]: Volume throughput'
         type: DEPENDENT
         key: fs.node.perf[{#ID},vdisk_mb]
@@ -2996,7 +3008,7 @@ zabbix_export:
           value: performance
         - tag: node
           value: '{#NAME}'
-      - uuid: 8f6d1bcb150f5d89b4acb68664803355
+      - uuid: 8f6d1bcb150f4d89b4acb68664803355
         name: 'Node [{#NAME}]: Volume read throughput'
         type: DEPENDENT
         key: fs.node.perf[{#ID},vdisk_r_mb]
@@ -3018,7 +3030,7 @@ zabbix_export:
           value: performance
         - tag: node
           value: '{#NAME}'
-      - uuid: 7ab2773310ba589898e2672ecf7e39b6
+      - uuid: 7ab2773310ba489898e2672ecf7e39b6
         name: 'Node [{#NAME}]: Volume write throughput'
         type: DEPENDENT
         key: fs.node.perf[{#ID},vdisk_w_mb]
@@ -3040,7 +3052,7 @@ zabbix_export:
           value: performance
         - tag: node
           value: '{#NAME}'
-      - uuid: d22c5de58a3550b48d9cd4fbc8e9abae
+      - uuid: d22c5de58a3540b48d9cd4fbc8e9abae
         name: 'Node [{#NAME}]: Volume latency'
         type: DEPENDENT
         key: fs.node.perf[{#ID},vdisk_ms]
@@ -3059,7 +3071,7 @@ zabbix_export:
           value: performance
         - tag: node
           value: '{#NAME}'
-      - uuid: e2c9cf477e4c5742a7dff81d1a513699
+      - uuid: e2c9cf477e4c4742a7dff81d1a513699
         name: 'Node [{#NAME}]: Volume read latency'
         type: DEPENDENT
         key: fs.node.perf[{#ID},vdisk_r_ms]
@@ -3079,7 +3091,7 @@ zabbix_export:
         - tag: node
           value: '{#NAME}'
         trigger_prototypes:
-        - uuid: 9faff46e203e5190b50bd6b1cce1c934
+        - uuid: 9faff46e203e4190b50bd6b1cce1c934
           expression: avg(/IBM FlashSystem by HTTP/fs.node.perf[{#ID},vdisk_r_ms],{$FS.PERF.TIME})>{$FS.LATENCY.HIGH}
           name: 'FlashSystem: Node [{#NAME}]: Volume read latency is too high (over {$FS.LATENCY.HIGH} for {$FS.PERF.TIME})'
           opdata: 'Current: {ITEM.LASTVALUE1}'
@@ -3095,7 +3107,7 @@ zabbix_export:
           tags:
           - tag: scope
             value: performance
-        - uuid: a3125b031d235a8f9bd8d02e870cc42b
+        - uuid: a3125b031d234a8f9bd8d02e870cc42b
           expression: avg(/IBM FlashSystem by HTTP/fs.node.perf[{#ID},vdisk_r_ms],{$FS.PERF.TIME})>{$FS.LATENCY.WARN}
           name: 'FlashSystem: Node [{#NAME}]: Volume read latency is high (over {$FS.LATENCY.WARN} for {$FS.PERF.TIME})'
           opdata: 'Current: {ITEM.LASTVALUE1}'
@@ -3110,10 +3122,11 @@ zabbix_export:
             expression: nodata(/IBM FlashSystem by HTTP/fs.api.status,{$FS.NODATA.TIME})=1
           - name: 'FlashSystem: Node [{#NAME}]: Volume read latency is too high (over {$FS.LATENCY.HIGH} for {$FS.PERF.TIME})'
             expression: avg(/IBM FlashSystem by HTTP/fs.node.perf[{#ID},vdisk_r_ms],{$FS.PERF.TIME})>{$FS.LATENCY.HIGH}
+            recovery_expression: avg(/IBM FlashSystem by HTTP/fs.node.perf[{#ID},vdisk_r_ms],{$FS.PERF.TIME})<{$FS.LATENCY.HIGH}*0.8
           tags:
           - tag: scope
             value: performance
-      - uuid: b818d6a2e7125bf589ba388194183973
+      - uuid: b818d6a2e7124bf589ba388194183973
         name: 'Node [{#NAME}]: Volume write latency'
         type: DEPENDENT
         key: fs.node.perf[{#ID},vdisk_w_ms]
@@ -3133,7 +3146,7 @@ zabbix_export:
         - tag: node
           value: '{#NAME}'
         trigger_prototypes:
-        - uuid: e7e1804f8b1b56ef8105b221fd14377d
+        - uuid: e7e1804f8b1b46ef8105b221fd14377d
           expression: avg(/IBM FlashSystem by HTTP/fs.node.perf[{#ID},vdisk_w_ms],{$FS.PERF.TIME})>{$FS.LATENCY.HIGH}
           name: 'FlashSystem: Node [{#NAME}]: Volume write latency is too high (over {$FS.LATENCY.HIGH} for {$FS.PERF.TIME})'
           opdata: 'Current: {ITEM.LASTVALUE1}'
@@ -3149,7 +3162,7 @@ zabbix_export:
           tags:
           - tag: scope
             value: performance
-        - uuid: 6737bb2946755ff882969045d03832aa
+        - uuid: 6737bb2946754ff882969045d03832aa
           expression: avg(/IBM FlashSystem by HTTP/fs.node.perf[{#ID},vdisk_w_ms],{$FS.PERF.TIME})>{$FS.LATENCY.WARN}
           name: 'FlashSystem: Node [{#NAME}]: Volume write latency is high (over {$FS.LATENCY.WARN} for {$FS.PERF.TIME})'
           opdata: 'Current: {ITEM.LASTVALUE1}'
@@ -3164,10 +3177,11 @@ zabbix_export:
             expression: nodata(/IBM FlashSystem by HTTP/fs.api.status,{$FS.NODATA.TIME})=1
           - name: 'FlashSystem: Node [{#NAME}]: Volume write latency is too high (over {$FS.LATENCY.HIGH} for {$FS.PERF.TIME})'
             expression: avg(/IBM FlashSystem by HTTP/fs.node.perf[{#ID},vdisk_w_ms],{$FS.PERF.TIME})>{$FS.LATENCY.HIGH}
+            recovery_expression: avg(/IBM FlashSystem by HTTP/fs.node.perf[{#ID},vdisk_w_ms],{$FS.PERF.TIME})<{$FS.LATENCY.HIGH}*0.8
           tags:
           - tag: scope
             value: performance
-      - uuid: 62e911692b905864b8677c4f230a56c9
+      - uuid: 62e911692b904864b8677c4f230a56c9
         name: 'Node [{#NAME}]: Drive read latency'
         type: DEPENDENT
         key: fs.node.perf[{#ID},drive_r_ms]
@@ -3186,7 +3200,7 @@ zabbix_export:
           value: performance
         - tag: node
           value: '{#NAME}'
-      - uuid: 8f99c7097cbd5dd9b429f1e680c65d5b
+      - uuid: 8f99c7097cbd4dd9b429f1e680c65d5b
         name: 'Node [{#NAME}]: Drive write latency'
         type: DEPENDENT
         key: fs.node.perf[{#ID},drive_w_ms]
@@ -3205,7 +3219,7 @@ zabbix_export:
           value: performance
         - tag: node
           value: '{#NAME}'
-      - uuid: a795bc57ad7655468bf0e96c18e264aa
+      - uuid: a795bc57ad7645468bf0e96c18e264aa
         name: 'Node [{#NAME}]: Write cache fullness'
         type: DEPENDENT
         key: fs.node.perf[{#ID},write_cache_pc]
@@ -3225,7 +3239,7 @@ zabbix_export:
         - tag: node
           value: '{#NAME}'
         trigger_prototypes:
-        - uuid: cefa852b6b215158873a0ad667673c37
+        - uuid: cefa852b6b214158873a0ad667673c37
           expression: avg(/IBM FlashSystem by HTTP/fs.node.perf[{#ID},write_cache_pc],{$FS.PERF.TIME})>{$FS.CACHE.WRITE.WARN}
           name: 'FlashSystem: Node [{#NAME}]: Write cache fullness is high (over {$FS.CACHE.WRITE.WARN} for {$FS.PERF.TIME})'
           opdata: 'Current: {ITEM.LASTVALUE1}'
@@ -3241,7 +3255,7 @@ zabbix_export:
           tags:
           - tag: scope
             value: performance
-      - uuid: e80e057ec9645de391d4915efb9957fd
+      - uuid: e80e057ec9644de391d4915efb9957fd
         name: 'Node [{#NAME}]: FC throughput'
         type: DEPENDENT
         key: fs.node.perf[{#ID},fc_mb]
@@ -3276,7 +3290,7 @@ zabbix_export:
         - $.perf.nodes
         error_handler: DISCARD_VALUE
       graph_prototypes:
-      - uuid: 6a64f8164e0d59ca9f0b61fbc7553217
+      - uuid: 6a64f8164e0d49ca9f0b61fbc7553217
         name: 'FlashSystem: Node [{#NAME}]: Volume latency'
         graph_items:
         - color: 1A7C11
@@ -3288,7 +3302,7 @@ zabbix_export:
           item:
             host: IBM FlashSystem by HTTP
             key: fs.node.perf[{#ID},vdisk_w_ms]
-      - uuid: 6bbff9952a765fee92fecb8a940a25c8
+      - uuid: 6bbff9952a764fee92fecb8a940a25c8
         name: 'FlashSystem: Node [{#NAME}]: CPU and write cache'
         graph_items:
         - color: 1A7C11
@@ -3300,7 +3314,7 @@ zabbix_export:
           item:
             host: IBM FlashSystem by HTTP
             key: fs.node.perf[{#ID},write_cache_pc]
-    - uuid: d8fc0c33a7fa541dac68a587b8b72916
+    - uuid: d8fc0c33a7fa441dac68a587b8b72916
       name: Drive wear discovery
       type: DEPENDENT
       key: fs.drive.wear.discovery
@@ -3317,7 +3331,7 @@ zabbix_export:
       enabled_lifetime_type: DISABLE_NEVER
       description: Drives that report write endurance (flash). Runs hourly.
       item_prototypes:
-      - uuid: d5560991e64e53bbbafb3c33331ad680
+      - uuid: d5560991e64e43bbbafb3c33331ad680
         name: '{#NAME}: Write endurance used'
         type: DEPENDENT
         key: fs.drive.wear[{#ID}]
@@ -3335,7 +3349,7 @@ zabbix_export:
         - tag: component
           value: drive
         trigger_prototypes:
-        - uuid: bfa1dc6e6e9c53cbb031a3a120550811
+        - uuid: bfa1dc6e6e9c43cbb031a3a120550811
           expression: last(/IBM FlashSystem by HTTP/fs.drive.wear[{#ID}])>={$FS.DRIVE.WEAR.HIGH}
           name: 'FlashSystem: {#NAME} write endurance used is over {$FS.DRIVE.WEAR.HIGH}%'
           opdata: 'Used: {ITEM.LASTVALUE1}'
@@ -3349,7 +3363,7 @@ zabbix_export:
           tags:
           - tag: scope
             value: availability
-        - uuid: 483928818bbc506487cf21a225f963d5
+        - uuid: 483928818bbc406487cf21a225f963d5
           expression: last(/IBM FlashSystem by HTTP/fs.drive.wear[{#ID}])>={$FS.DRIVE.WEAR.WARN}
           name: 'FlashSystem: {#NAME} write endurance used is over {$FS.DRIVE.WEAR.WARN}%'
           opdata: 'Used: {ITEM.LASTVALUE1}'
@@ -3365,7 +3379,7 @@ zabbix_export:
           tags:
           - tag: scope
             value: availability
-      - uuid: e374e68f671f58179c36e28d03171dbb
+      - uuid: e374e68f671f48179c36e28d03171dbb
         name: '{#NAME}: Replacement date'
         type: DEPENDENT
         key: fs.drive.replacement_date[{#ID}]
@@ -3478,7 +3492,7 @@ zabbix_export:
       value: CHANGE_IF_NEEDED
       description: Do not discover ports whose name matches, e.g. "node1 FC port 4".
     dashboards:
-    - uuid: f73fb3183ed75d8eb001ca605b78a1b5
+    - uuid: f73fb3183ed74d8eb001ca605b78a1b5
       name: FlashSystem overview
       pages:
       - widgets:
@@ -3616,7 +3630,7 @@ zabbix_export:
             name: reference
             value: FSNLT
     valuemaps:
-    - uuid: 1d158172f1ef5b19a3a947f0294f649b
+    - uuid: 1d158172f1ef4b19a3a947f0294f649b
       name: FlashSystem status
       mappings:
       - value: '0'
@@ -3630,7 +3644,7 @@ zabbix_export:
       - value: '9'
         newvalue: Unknown
   graphs:
-  - uuid: eb39116c1ef75952bbe3b128bc7d2b63
+  - uuid: eb39116c1ef74952bbe3b128bc7d2b63
     name: 'FlashSystem: IOPS'
     graph_items:
     - color: 1A7C11
@@ -3642,7 +3656,7 @@ zabbix_export:
       item:
         host: IBM FlashSystem by HTTP
         key: fs.perf[vdisk_w_io,cur]
-  - uuid: 1ee78cfe183a504193e99c79f9a69654
+  - uuid: 1ee78cfe183a404193e99c79f9a69654
     name: 'FlashSystem: Throughput'
     graph_items:
     - color: 1A7C11
@@ -3654,7 +3668,7 @@ zabbix_export:
       item:
         host: IBM FlashSystem by HTTP
         key: fs.perf[vdisk_w_mb,cur]
-  - uuid: 36661631c9fd513fa9ca2e5d6e6746a1
+  - uuid: 36661631c9fd413fa9ca2e5d6e6746a1
     name: 'FlashSystem: Volume latency'
     graph_items:
     - color: 1A7C11
@@ -3676,7 +3690,7 @@ zabbix_export:
       item:
         host: IBM FlashSystem by HTTP
         key: fs.perf[vdisk_w_ms,peak]
-  - uuid: ecd1cfbfc5885d58824a94efa3c94c03
+  - uuid: ecd1cfbfc5884d58824a94efa3c94c03
     name: 'FlashSystem: CPU and write cache'
     graph_items:
     - color: 1A7C11
