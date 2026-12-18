@@ -2592,8 +2592,8 @@ zabbix_export:
           parameters:
           - $.pools[?(@.id == '{#ID}')].phys_cap.first()
           error_handler: DISCARD_VALUE
-        - type: VALIDATE_RANGE
-          parameters: &id001
+        - type: IN_RANGE
+          parameters:
           - '0'
           - ''
           error_handler: DISCARD_VALUE
@@ -2616,8 +2616,10 @@ zabbix_export:
           parameters:
           - $.pools[?(@.id == '{#ID}')].phys_used.first()
           error_handler: DISCARD_VALUE
-        - type: VALIDATE_RANGE
-          parameters: *id001
+        - type: IN_RANGE
+          parameters:
+          - '0'
+          - ''
           error_handler: DISCARD_VALUE
         master_item:
           key: fs.status.get
@@ -2638,8 +2640,10 @@ zabbix_export:
           parameters:
           - $.pools[?(@.id == '{#ID}')].phys_pused.first()
           error_handler: DISCARD_VALUE
-        - type: VALIDATE_RANGE
-          parameters: *id001
+        - type: IN_RANGE
+          parameters:
+          - '0'
+          - ''
           error_handler: DISCARD_VALUE
         master_item:
           key: fs.status.get
@@ -2723,8 +2727,10 @@ zabbix_export:
           parameters:
           - $.pools[?(@.id == '{#ID}')].compression_ratio.first()
           error_handler: DISCARD_VALUE
-        - type: VALIDATE_RANGE
-          parameters: *id001
+        - type: IN_RANGE
+          parameters:
+          - '0'
+          - ''
           error_handler: DISCARD_VALUE
         master_item:
           key: fs.status.get
@@ -2745,8 +2751,10 @@ zabbix_export:
           parameters:
           - $.pools[?(@.id == '{#ID}')].overalloc.first()
           error_handler: DISCARD_VALUE
-        - type: VALIDATE_RANGE
-          parameters: *id001
+        - type: IN_RANGE
+          parameters:
+          - '0'
+          - ''
           error_handler: DISCARD_VALUE
         master_item:
           key: fs.status.get
